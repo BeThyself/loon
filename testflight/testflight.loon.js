@@ -107,6 +107,8 @@ function readConfig() {
 const CONFIG = readConfig();
 const state = loadState();
 const isFirstRun = !$persistentStore.read(BASELINE_KEY);
+console.log('[tf] 参数类型=' + CONFIG.argType + ' 配置来源=' + CONFIG.source +
+  ' keys=' + CONFIG.keys.length + ' 首次运行=' + isFirstRun);
 
 function loadState() {
   try {
@@ -163,6 +165,8 @@ function next() {
   classify(key, (res) => {
     const label = res.name || key;
     results.push({ key, prev, status: res.status, name: res.name, detail: res.detail });
+    console.log('[tf] ' + key + ' → ' + res.status + (res.name ? ' (' + res.name + ')' : '') +
+      (res.detail ? ' ' + res.detail : '') + ' 上次=' + (prev || '无'));
 
     if (res.status !== 'error' && res.status !== 'unknown') {
       state[key] = { status: res.status, name: res.name || ((state[key] && state[key].name) || '') };
@@ -201,6 +205,8 @@ function finish() {
     (removed.length ? '，已下架 ' + removed.length : '') +
     (failed.length ? '，失败 ' + failed.length : '');
 
+  console.log('[tf] 汇总 ' + summary + ' 配置来源=' + CONFIG.source);
+
   if (!CONFIG.keys.length) {
     notify(
       'TestFlight 监控未配置',
@@ -236,6 +242,7 @@ function bootstrap() {
     { url: REMOTE_KEYS_URL, headers: { 'User-Agent': UA }, timeout: CONFIG.timeout },
     (err, resp, data) => {
       const code = resp && (resp.status || resp.statusCode);
+      console.log('[tf] 读取 keys.txt 返回 ' + (err ? 'error:' + err : code));
       if (!err && code === 200 && typeof data === 'string') {
         const t = collectTokens(data);
         if (t.keys.length) {
