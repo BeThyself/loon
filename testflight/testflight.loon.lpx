@@ -1,12 +1,12 @@
 #!name = TestFlight 名额监控
-#!desc = 定时检查指定的 TestFlight 公测链接，有名额释放时手机本地通知。只需填 join 链接后面那 8 位 appkey。
+#!desc = 定时检查指定的 TestFlight 公测链接，有名额释放时手机本地通知。appkey 默认读仓库 testflight/keys.txt，插件参数留空即可。
 #!author = thyself
 #!date = 2026-11-29
 #!tag = 监控,通知,TestFlight
 #!loon_version = 3.5.1(983)
 
 [Argument]
-appkeys = input,"",type=string,tag=AppKey 列表,desc=逗号分隔；加 debug 每次运行都汇报一次
+appkeys = input,"",type=string,tag=AppKey 列表（可选）,desc=留空则读仓库 testflight/keys.txt；填了就优先生效
 schedule = input,"*/15 * * * *",type=string,tag=检查周期,desc=5 段 cron，默认每 15 分钟
 timeout_ms = input,120,type=number,tag=脚本超时(秒)
 

@@ -124,8 +124,12 @@ function check(name, cond, extra) {
   });
   check('404 停下架通知', r.notifications.length === 1 && /下架/.test(r.notifications[0].title), r.notifications);
 
-  // 5. 没配置
-  r = await run({ keyArg: { appkeys: '' }, store: {}, fetcher: realFetcher() });
+  // 5. 没配置（参数空、keys.txt 也取不到）
+  r = await run({
+    keyArg: '',
+    store: {},
+    fetcher: realFetcher({ 'keys.txt': { status: 404, body: 'Not Found' } }),
+  });
   check('未配置时提示', r.notifications.length === 1 && /未配置/.test(r.notifications[0].title), r.notifications);
 
   // 6. 字符串参数（插件现在用的形式）
@@ -174,6 +178,31 @@ function check(name, cond, extra) {
     fetcher: realFetcher({ Bx9gxXTN: { body: '<html><body>changed</body></html>' } }),
   });
   check('结构变化时提示', r.notifications.length === 1 && /结构可能变了/.test(r.notifications[0].title), r.notifications);
+
+  // 11. 参数为空时自动读仓库 keys.txt
+  r = await run({
+    keyArg: '',
+    store: {},
+    fetcher: realFetcher({
+      'keys.txt': { body: '# 监控列表\nBx9gxXTN\n' },
+    }),
+  });
+  check(
+    '空参数时读 keys.txt',
+    r.notifications.length === 1 &&
+      /已启动/.test(r.notifications[0].title) &&
+      /keys\.txt/.test(r.notifications[0].body),
+    r.notifications
+  );
+  check('keys.txt 的 key 被写入状态', !!JSON.parse(r.state['tf_monitor_state'] || '{}').Bx9gxXTN, r.state);
+
+  // 12. keys.txt 里带 debug 开关
+  r = await run({
+    keyArg: '',
+    store: { tf_monitor_baseline: 'x' },
+    fetcher: realFetcher({ 'keys.txt': { body: 'Bx9gxXTN, debug' } }),
+  });
+  check('keys.txt 的 debug 生效', r.notifications.length === 1 && /手动检查完成/.test(r.notifications[0].title), r.notifications);
 
   const failed = cases.filter((c) => !c.ok).length;
   console.log('\n' + (cases.length - failed) + '/' + cases.length + ' passed');
