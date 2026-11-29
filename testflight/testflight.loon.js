@@ -20,6 +20,7 @@ const FALLBACK_KEYS = [];
 
 const STATE_KEY = 'tf_monitor_state';
 const BASELINE_KEY = 'tf_monitor_baseline';
+const KEYS_KEY = 'tf_monitor_keys';
 const GAP_MS = 1500; // 两次请求间隔，别调太小，苹果会 429
 const DEFAULT_TIMEOUT = 8000;
 
@@ -30,6 +31,7 @@ function readConfig() {
   let keys = [];
   let notifyFull = false;
   let timeout = DEFAULT_TIMEOUT;
+  let debug = false;
 
   let arg = typeof $argument === 'undefined' ? null : $argument;
   if (typeof arg === 'string') {
@@ -43,14 +45,33 @@ function readConfig() {
     }
   }
 
+  const takeTokens = (text) => {
+    String(text)
+      .split(/[,，;；\s]+/)
+      .forEach((t) => {
+        const v = t.trim();
+        if (!v) return;
+        const low = v.toLowerCase();
+        if (low === 'full' || low === 'notifyfull') return (notifyFull = true);
+        if (low === 'debug') return (debug = true);
+        keys.push(v);
+      });
+  };
+
   if (arg && typeof arg === 'object') {
-    const k = arg.appkeys || arg.keys || '';
-    keys = String(k).split(/[,，\s]+/);
+    takeTokens(arg.appkeys || arg.keys || '');
     if (arg.notify_full === true || arg.notify_full === 'true') notifyFull = true;
+    if (arg.debug === true || arg.debug === 'true') debug = true;
     const t = Number(arg.timeout_ms);
     if (t > 0) timeout = t;
   } else if (typeof arg === 'string' && arg.trim()) {
-    keys = arg.split(/[,，\s]+/);
+    takeTokens(arg);
+  }
+
+  // 参数没传到时，退回持久化存储（可用「设置」脚本写入）
+  if (!keys.length) {
+    const saved = $persistentStore.read(KEYS_KEY);
+    if (saved) takeTokens(saved);
   }
 
   if (!keys.length && Array.isArray(FALLBACK_KEYS) && FALLBACK_KEYS.length) {
@@ -63,7 +84,17 @@ function readConfig() {
   // 去重
   keys = keys.filter((k, i) => keys.indexOf(k) === i);
 
-  return { keys, notifyFull, timeout };
+  return { keys, notifyFull, timeout, debug };
+}
+
+// 供「保存 appkey」脚本调用：把参数写进持久化存储
+function saveKeys(text) {
+  const list = String(text || '')
+    .split(/[,，;；\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^[A-Za-z0-9]{6,12}$/.test(s));
+  $persistentStore.write(list.join(','), KEYS_KEY);
+  return list;
 }
 
 function loadState() {
@@ -161,20 +192,24 @@ function finish() {
   const failed = results.filter((r) => r.status === 'error');
   const removed = results.filter((r) => r.status === 'removed');
 
+  const summary =
+    '共 ' + results.length + ' 个：有名额 ' + open.length +
+    '，满额 ' + full.length + '，不开放 ' + closed.length +
+    (removed.length ? '，已下架 ' + removed.length : '') +
+    (failed.length ? '，失败 ' + failed.length : '');
+
   if (!CONFIG.keys.length) {
     notify('TestFlight 监控未配置', '缺少 appkey', '在插件参数里填 join/ 后面那 8 位，多个用逗号分隔。');
   } else if (isFirstRun) {
     $persistentStore.write(new Date().toISOString(), BASELINE_KEY);
     const names = open.map((r) => r.name || r.key).join('、');
-    notify(
-      'TestFlight 监控已启动',
-      '共 ' + results.length + ' 个 App',
-      '当前有名额 ' + open.length + ' 个' + (names ? '：' + names : '') +
-        '，满额 ' + full.length + '，不开放 ' + closed.length +
-        (failed.length ? '，请求失败 ' + failed.length : '') + '。有名额释放时再提醒你。'
-    );
+    notify('TestFlight 监控已启动', summary, '当前' + (names ? '有名额：' + names + '。' : '没有释放名额。') + '有名额时会提醒你。');
+  } else if (CONFIG.debug) {
+    notify('TestFlight 手动检查完成', summary, '这是 debug 模式，每次运行都会报告一次。');
   } else if (failed.length === results.length) {
     notify('TestFlight 监控请求失败', '全部 ' + failed.length + ' 个都失败', '检查网络或稍后再试。');
+  } else if (closed.length === results.length && closed.every((r) => r.status === 'unknown')) {
+    notify('TestFlight 页面结构可能变了', '全部判定为未知', 'Apple 页面文案可能调整，需要更新判定规则。');
   }
 
   if (typeof $done === 'function') $done();

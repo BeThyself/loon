@@ -128,6 +128,53 @@ function check(name, cond, extra) {
   r = await run({ keyArg: { appkeys: '' }, store: {}, fetcher: realFetcher() });
   check('未配置时提示', r.notifications.length === 1 && /未配置/.test(r.notifications[0].title), r.notifications);
 
+  // 6. 字符串参数（插件现在用的形式）
+  r = await run({
+    keyArg: 'Bx9gxXTN',
+    store: {},
+    fetcher: realFetcher(),
+  });
+  check('字符串参数可用', JSON.parse(r.state['tf_monitor_state'] || '{}').Bx9gxXTN !== undefined, r.state);
+
+  // 7. 参数丢失时读持久化存储
+  r = await run({
+    keyArg: '',
+    store: { tf_monitor_keys: 'Bx9gxXTN' },
+    fetcher: realFetcher(),
+  });
+  check('参数丢失回退存储', JSON.parse(r.state['tf_monitor_state'] || '{}').Bx9gxXTN !== undefined, r.state);
+
+  // 8. 没有任何变化时不该发通知
+  r = await run({
+    keyArg: 'Bx9gxXTN',
+    store: {
+      tf_monitor_state: JSON.stringify({ Bx9gxXTN: { status: 'full', name: 'Lokey' } }),
+      tf_monitor_baseline: 'x',
+    },
+    fetcher: realFetcher(),
+  });
+  check('无变化不打扰', r.notifications.length === 0, r.notifications);
+
+  // 9. debug 标记每次汇报
+  r = await run({
+    keyArg: 'Bx9gxXTN,debug',
+    store: {
+      tf_monitor_state: JSON.stringify({ Bx9gxXTN: { status: 'full', name: 'Lokey' } }),
+      tf_monitor_baseline: 'x',
+    },
+    fetcher: realFetcher(),
+  });
+  check('debug 每次汇报', r.notifications.length === 1 && /手动检查完成/.test(r.notifications[0].title), r.notifications);
+  check('debug 不当成 appkey', !r.state['tf_monitor_state'].includes('"debug"'), r.state);
+
+  // 10. 页面结构无法识别时提示
+  r = await run({
+    keyArg: 'Bx9gxXTN',
+    store: { tf_monitor_baseline: 'x' },
+    fetcher: realFetcher({ Bx9gxXTN: { body: '<html><body>changed</body></html>' } }),
+  });
+  check('结构变化时提示', r.notifications.length === 1 && /结构可能变了/.test(r.notifications[0].title), r.notifications);
+
   const failed = cases.filter((c) => !c.ok).length;
   console.log('\n' + (cases.length - failed) + '/' + cases.length + ' passed');
   process.exit(failed ? 1 : 0);
