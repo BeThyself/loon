@@ -11,5 +11,6 @@ schedule = input,"*/15 * * * *",type=string,tag=检查周期,desc=5 段 cron，�
 timeout_ms = input,120,type=number,tag=脚本超时(秒)
 
 [Script]
-cron ${schedule} then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/testflight.loon.js", "${appkeys}") with timeout=${timeout_ms}
-generic then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/testflight.loon.js", "${appkeys}") with img_url="checkmark.seal", timeout=${timeout_ms}
+cron ${schedule} then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/testflight.loon.js?v=2", "${appkeys}") with timeout=${timeout_ms}
+generic then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/testflight.loon.js?v=2", "${appkeys}") with img_url="checkmark.seal", timeout=${timeout_ms}
+generic then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/ping.js?v=2") with img_url="bolt.horizontal.circle", timeout=30
