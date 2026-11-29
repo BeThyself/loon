@@ -18,6 +18,7 @@
 | 随时跑路 刷新凭证 v8 | [`runanytime/runanytime-capture.lpx`](runanytime/runanytime-capture.lpx) | 从成功认证响应独立保存刷新 Cookie，防止普通请求覆盖；捕获端仅保存；服务器每天北京时间 09:02～09:12 自动续期并签到，隔日稳定性观察中 | 登录/刷新成功响应 + 手动自检 | 本仓库源码 / 自家 VPS 托管 |
 | NodeSeek 链接跳 App | [`nodeseek-jump/nodeseek-jump.lpx`](nodeseek-jump/nodeseek-jump.lpx) | 防循环 v2：仅放行根地址 Referer 保护正文；帖子 Referer 仍可 302 到 NS Connect（需 v1.5.0+） | 非根 Referer 的 GET 帖子链接 | 内嵌于 lpx |
 | 星驰 API 登录签到 | [`xingchi/xingchi.loon.lpx`](xingchi/xingchi.loon.lpx) | 网页捕获登录会话，必要时刷新 Token，每天手机本地时间 09:00 查询并签到 | cron + 登录/刷新捕获 | 本仓库，上游 JS 原样迁移 |
+| TestFlight 名额监控 | [`testflight/testflight.loon.lpx`](testflight/testflight.loon.lpx) | 定时抓公开邀请页判状态，名额释放才提醒，点通知直接跳转抢号 | cron，默认每 15 分钟 + 插件参数 | 本仓库 |
 
 ## 安装
 
@@ -59,6 +60,8 @@ runanytime/   runanytime-capture.lpx · runanytime-capture.js
 nodeseek-jump/ nodeseek-jump.lpx · test_rewrite.py
 xingchi/      xingchi.loon.lpx · xingchi.loon.js · THIRD_PARTY_LICENSE.txt
               tests/xingchi.test.mjs（安装、参数与验证范围见目录 README）
+testflight/   testflight.loon.lpx · testflight.loon.js · tests/run.js
+              （状态判定、通知规则与排查见目录 README）
 ```
 
 ## 随时跑路服务端配套

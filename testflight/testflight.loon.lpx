@@ -1,0 +1,15 @@
+#!name = TestFlight 名额监控
+#!desc = 定时检查指定的 TestFlight 公测链接，有名额释放时手机本地通知。只需填 join 链接后面那 8 位 appkey。
+#!author = thyself
+#!date = 2026-11-29
+#!tag = 监控,通知,TestFlight
+#!loon_version = 3.5.1(983)
+
+[Argument]
+appkeys = input,"",type=string,tag=AppKey 列表,desc=逗号分隔，取 testflight.apple.com/join/ 后面那串
+schedule = input,"*/15 * * * *",type=string,tag=检查周期,desc=5 段 cron，默认每 15 分钟
+notify_full = switch,false,type=boolean,tag=满额也通知,desc=默认只在释放名额时提醒
+timeout_ms = input,8000,type=number,tag=单次超时(ms)
+
+[Script]
+cron ${schedule} then script("https://raw.githubusercontent.com/BeThyself/loon/main/testflight/testflight.loon.js", {${appkeys}, ${notify_full}, ${timeout_ms}}) with timeout=120
