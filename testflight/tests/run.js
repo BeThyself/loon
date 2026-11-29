@@ -8,6 +8,9 @@ const SOURCE = fs.readFileSync(SCRIPT, 'utf8');
 const FULL_HTML =
   '<html><head><title>Join the Lokey beta - TestFlight - Apple</title></head>' +
   '<body>This beta is full.</body></html>';
+const CLOSED_HTML =
+  '<html><head><title>TestFlight - Apple</title></head>' +
+  '<body>This beta isn&#39;t accepting any new testers right now.</body></html>';
 const OPEN_HTML =
   '<html><head><title>Join the Lokey beta - TestFlight - Apple</title></head>' +
   '<body>To join the beta, open the link.</body></html>';
@@ -74,7 +77,7 @@ function check(name, cond, extra) {
   let r = await run({
     keyArg: { appkeys: 'Bx9gxXTN', notify_full: false, timeout_ms: 8000 },
     store: {},
-    fetcher: realFetcher(),
+    fetcher: realFetcher({ Bx9gxXTN: { body: FULL_HTML } }),
   });
   check('首次运行发启动通知', r.notifications.length === 1 && /已启动/.test(r.notifications[0].title), r.notifications);
   check('满额状态写入', r.state['tf_monitor_state'] && JSON.parse(r.state['tf_monitor_state']).Bx9gxXTN.status === 'full', r.state);
@@ -203,6 +206,30 @@ function check(name, cond, extra) {
     fetcher: realFetcher({ 'keys.txt': { body: 'Bx9gxXTN, debug' } }),
   });
   check('keys.txt 的 debug 生效', r.notifications.length === 1 && /手动检查完成/.test(r.notifications[0].title), r.notifications);
+
+  // 13. &#39; 实体必须能识别为「不开放」，不能落 unknown
+  r = await run({
+    keyArg: 'Bx9gxXTN',
+    store: {
+      tf_monitor_state: JSON.stringify({ Bx9gxXTN: { status: 'full', name: 'Lokey' } }),
+      tf_monitor_baseline: 'x',
+    },
+    fetcher: realFetcher({ Bx9gxXTN: { body: CLOSED_HTML } }),
+  });
+  const st = JSON.parse(r.state['tf_monitor_state']).Bx9gxXTN.status;
+  check('&#39; 实体识别为不开放', st === 'closed', r.state);
+  check('满额→不开放 不打扰', r.notifications.length === 0, r.notifications);
+
+  // 14. 不开放 → 有名额 要提醒
+  r = await run({
+    keyArg: 'Bx9gxXTN',
+    store: {
+      tf_monitor_state: JSON.stringify({ Bx9gxXTN: { status: 'closed', name: 'Lokey' } }),
+      tf_monitor_baseline: 'x',
+    },
+    fetcher: realFetcher({ Bx9gxXTN: { body: OPEN_HTML } }),
+  });
+  check('不开放→有名额 提醒', r.notifications.length === 1 && /有名额/.test(r.notifications[0].title), r.notifications);
 
   const failed = cases.filter((c) => !c.ok).length;
   console.log('\n' + (cases.length - failed) + '/' + cases.length + ' passed');

@@ -33,8 +33,8 @@ const KEYS_KEY = 'tf_monitor_keys';
 const GAP_MS = 1500; // 两次请求间隔，调小容易被 429
 const DEFAULT_TIMEOUT = 8000;
 
-const FULL_RE =
-  /This beta is full\.?|isn't accepting any new testers right now|版本的测试员已满|目前不接受任何新测试员/i;
+const FULL_RE = /This beta is full|版本的测试员已满/i;
+const CLOSED_RE = /isn.?t accepting any new testers|目前不接受任何新测试员/i;
 const TITLE_RE =
   /<title>\s*(?:Join the (.+?) beta|加入 Beta 版[“"](.+?)[”"])\s*[-–]?\s*TestFlight/i;
 
@@ -123,31 +123,65 @@ function saveState(s) {
   $persistentStore.write(JSON.stringify(s), STATE_KEY);
 }
 
+// 苹果页面里撇号是 &#39;，直接匹配 isn't 会漏
+function decodeHtml(text) {
+  return String(text || '')
+    .replace(/&#0*39;|&apos;|&#8217;|’/gi, "'")
+    .replace(/&quot;|&#0*34;/gi, '"')
+    .replace(/&amp;/gi, '&');
+}
+
 function parsePage(html) {
-  const m = html.match(TITLE_RE);
+  const text = decodeHtml(html);
+  const m = text.match(TITLE_RE);
   const name = m ? (m[1] || m[2] || '').trim() : '';
-  if (FULL_RE.test(html)) return { status: 'full', name };
+  if (FULL_RE.test(text)) return { status: 'full', name };
+  if (CLOSED_RE.test(text)) return { status: 'closed', name };
   if (name) return { status: 'open', name };
   return { status: 'unknown', name: '' };
 }
 
-function classify(key, done) {
-  $httpClient.get(
-    {
-      url: URL_PREFIX + key,
-      headers: { 'User-Agent': UA, Accept: 'text/html' },
-      timeout: CONFIG.timeout,
-    },
-    (err, resp, data) => {
-      if (err) return done({ status: 'error', name: '', detail: String(err) });
-      const code = resp && (resp.status || resp.statusCode);
-      if (code === 404) return done({ status: 'removed', name: '' });
-      if (code !== 200 || typeof data !== 'string') {
-        return done({ status: 'error', name: '', detail: 'HTTP ' + code });
-      }
-      done(parsePage(data));
+function snippet(html) {
+  return String(html || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+function fetchPage(key, useDirect, cb) {
+  const opts = {
+    url: URL_PREFIX + key,
+    headers: { 'User-Agent': UA, Accept: 'text/html' },
+    timeout: CONFIG.timeout,
+  };
+  if (useDirect) opts.node = 'DIRECT';
+  $httpClient.get(opts, (err, resp, data) => {
+    if (err) return cb({ status: 'error', detail: String(err) });
+    const code = resp && (resp.status || resp.statusCode);
+    if (code === 404) return cb({ status: 'removed' });
+    if (code !== 200 || typeof data !== 'string') {
+      return cb({ status: 'error', detail: 'HTTP ' + code });
     }
-  );
+    const parsed = parsePage(data);
+    parsed.snippet = snippet(data);
+    parsed.direct = useDirect;
+    cb(parsed);
+  });
+}
+
+// 先按策略走；判定不出来时用 DIRECT 直连再试一次，排除代理改写页面
+function classify(key, done) {
+  fetchPage(key, false, (first) => {
+    if (first.status !== 'unknown') return done(first);
+    console.log('[tf] ' + key + ' 首次判定为 unknown，改用 DIRECT 重试；片段=' + first.snippet);
+    fetchPage(key, true, (second) => {
+      if (second.status === 'unknown') {
+        console.log('[tf] ' + key + ' DIRECT 仍是 unknown；片段=' + second.snippet);
+      }
+      done(second.status === 'unknown' ? second : second);
+    });
+  });
 }
 
 const results = [];
@@ -166,7 +200,8 @@ function next() {
     const label = res.name || key;
     results.push({ key, prev, status: res.status, name: res.name, detail: res.detail });
     console.log('[tf] ' + key + ' → ' + res.status + (res.name ? ' (' + res.name + ')' : '') +
-      (res.detail ? ' ' + res.detail : '') + ' 上次=' + (prev || '无'));
+      (res.detail ? ' ' + res.detail : '') + (res.direct ? ' [DIRECT]' : '') +
+      ' 上次=' + (prev || '无'));
 
     if (res.status !== 'error' && res.status !== 'unknown') {
       state[key] = { status: res.status, name: res.name || ((state[key] && state[key].name) || '') };
@@ -195,13 +230,14 @@ function finish() {
 
   const open = results.filter((r) => r.status === 'open');
   const full = results.filter((r) => r.status === 'full');
-  const unknown = results.filter((r) => r.status === 'unknown' || r.status === 'closed');
+  const closed = results.filter((r) => r.status === 'closed');
+  const unknown = results.filter((r) => r.status === 'unknown');
   const removed = results.filter((r) => r.status === 'removed');
   const failed = results.filter((r) => r.status === 'error');
 
   const summary =
     '共 ' + results.length + ' 个：有名额 ' + open.length + '，满额 ' + full.length +
-    '，不开放 ' + unknown.length +
+    '，不开放 ' + closed.length + (unknown.length ? '，未知 ' + unknown.length : '') +
     (removed.length ? '，已下架 ' + removed.length : '') +
     (failed.length ? '，失败 ' + failed.length : '');
 
@@ -228,7 +264,7 @@ function finish() {
     notify('TestFlight 手动检查完成', summary, 'debug 模式，每次运行都汇报。配置来源：' + CONFIG.source);
   } else if (failed.length === results.length) {
     notify('TestFlight 监控请求失败', '全部 ' + failed.length + ' 个都失败', '检查网络或稍后再试。');
-  } else if (unknown.length === results.length) {
+  } else if (unknown.length === results.length && results.length) {
     notify('TestFlight 页面结构可能变了', '全部判定为未知', 'Apple 页面文案可能调整，需要更新判定规则。');
   }
 
