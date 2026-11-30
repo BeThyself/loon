@@ -1,20 +1,19 @@
-#!name=AnyRouter 每日签到
-#!desc=自动签到 anyrouter.top（自动破解阿里云 WAF 挑战），每天 08:35。在手机浏览器登录一次即自动抓取凭证（未登录不抓、12 小时内不重复提醒），也可手动填 session。
+#!name=AnyRouter 每日签到 v5
+#!desc=适配新版 New API：先检查签到开关，再用 Bearer 请求 checkin；站点关闭或需人工验证时停止。每天手机本地 08:35，隔日自动运行请配置个人访问令牌；网页捕获的 Bearer 仅短期有效，不轮换浏览器 refresh，不执行远程挑战脚本。
 #!author=thyself
 #!system=iOS,iPadOS
 #!loon_version=3.5.1(988)
-#!date=2026-11-24
+#!date=2026-11-30
 #!tag=签到,工具
 
 [Argument]
-session = input,"",tag=Session,desc=留空自动抓取；也可填 session 值或整条 Cookie
-new_api_user = input,"",tag=用户 ID,desc=New-Api-User 头的值，可留空
-action = select,"checkin","login","clear",tag=运行模式,desc=checkin 签到；clear 清除本机凭据
+pat = input,"",tag=个人访问令牌,desc=填 nap_ 开头的个人访问令牌（非 sk- 模型 Key）；需 profile:read、wallet:read、wallet:write。留空仅用成功响应捕获的短期 Bearer
+action = select,"checkin","capture","clear",tag=运行模式,desc=checkin 检查并签到；capture 仅等待网页捕获；clear 清本机缓存（参数 pat 需另行清空）
 
 [Script]
-request if ${url} ~= /^https:\/\/anyrouter\.top\// then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js", {${session}, ${new_api_user}, ${action}}) with tag="AnyRouter 抓取凭证", timeout=10, requires_body=false
-cron "35 8 * * *" then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js", {${session}, ${new_api_user}, ${action}}) with tag="AnyRouter 每日签到", timeout=120
-generic then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js", {${session}, ${new_api_user}, ${action}}) with img_url="checkmark.seal.system", tag="AnyRouter 手动签到", timeout=120
+response if ${url} ~= /^https:\/\/anyrouter\.top\/api\/user\/(?:self|login(?:\/(?:2fa|verify|passkey\/finish))?|auth\/refresh|passkey\/login\/finish)(?:\?|$)/ && ${response.status} == 200 then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js?v=5-20261130", {${action}}) with tag="AnyRouter v5 成功响应捕获", timeout=10, requires_body=true
+cron "35 8 * * *" then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js?v=5-20261130", {${pat}, ${action}}) with tag="AnyRouter v5 每日签到", timeout=120
+generic then script("https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter.js?v=5-20261130", {${pat}, ${action}}) with img_url="checkmark.seal.system", tag="AnyRouter v5 手动签到", timeout=120
 
 [MITM]
 hostname = anyrouter.top

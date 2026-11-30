@@ -1,59 +1,55 @@
-# AnyRouter 每日签到（Loon）
+# AnyRouter 每日签到 v5（Loon）
 
-自动签到 `anyrouter.top`，并顺手破解它的阿里云 WAF 挑战。
+> **2026-11-30 现场核验**：公开 `GET /api/status` 返回 `version=v1.0.0-rc.52`、`checkin_enabled=false`、`turnstile_check=false`。这是当时状态，不承诺之后不变；v5 每次运行重新检查。当前应提示 `[AnyRouter] ℹ️ 站点已关闭签到`，不是 Cookie 过期，也不应继续提交签到。
 
-## 为什么不能直接用现成脚本
+## v5 迁移说明
 
-anyrouter.top 挂在阿里云 WAF 后面。裸 HTTP 请求只会拿到一段混淆 JS 挑战页（`var arg1='...'` + 一大坨自解码函数），它算出一个 `acw_sc__v2` cookie 才算放行。GitHub 上那批 Surge/Loon 脚本（如 `823302271/custom-clash`）用的是社区逆向出来的**固定混淆表 + 固定 XOR key**，但阿里云现在按部署随机化这张表，算出来的 cookie 是错的，请求会一直卡在挑战页。
+旧 `POST /api/user/sign_in` 返回 404；现在按 New API 使用 `POST /api/user/checkin`。认证从旧 `session + New-Api-User` 迁至 Bearer，**旧凭证不能直接沿用**。
 
-本脚本不再硬编码算法：把挑战页里的 `<script>` 丢进沙盒 `eval`，用 `document.cookie` 的 setter 拦截它自己算出的 `acw_sc__v2`，所以上游改表也不影响（除非换成另一种挑战）。
+- 先匿名查询站点开关，只有明确开放且没有 Turnstile 才继续。
+- `self` 验证账号 → 查询服务端今日状态 → 未签到时最多提交一次 → 查询新余额。
+- `success:false` 即业务失败，不能用 HTTP 200 或 `code:0` 当作签到成功。
+- 已签到不重复提交；超时结果未知，不重放 POST；401、403、429、WAF 分别报告。
+- 仅保存成功登录/续期/self 响应证实的 Bearer 和账号，普通请求、游客、不成功响应不覆盖凭证。
+- 同 token/账号不重复提醒，同账号 token 更新静默保存，通知间隔 12 小时；换账号通知。
+- **不保存或主动使用浏览器的 `new_api_refresh`**：该 Cookie 轮换会让浏览器和脚本相互失效。自动签到优先用独立 PAT。
+- 移除旧版远程挑战 JavaScript `eval/new Function`。验证由用户在网页正常完成；不自动破解、绕过 Turnstile，也不声称 eval 是安全沙盒。
 
-## 三种入口
+## 安装与升级
 
-| 入口 | 用途 |
-|---|---|
-| `AnyRouter 抓取凭证` | 自动，打开 anyrouter.top 时抓 session |
-| `AnyRouter 每日签到` | cron，默认 08:35 |
-| `AnyRouter 手动签到` | 脚本列表里手点，立刻看结果（不依赖 MITM） |
-
-## 安装
-
-1. Loon → 配置 → 插件 → 添加：
+1. **更新/重新导入插件**（v5 参数与 response 规则有变化，仅开关旧插件不够）：
    `https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter-checkin.lpx`
-2. 打开 MitM（插件已声明 `hostname = anyrouter.top`）。
-3. 用 Safari / AnyRouter 相关页面登录一次 `https://anyrouter.top/console`，插件会把 `Cookie` 和 `New-Api-User` 存下来（存 `$persistentStore`，不上传任何地方）。
-4. 之后每天 08:35 自动签到，可通知里看余额。
+2. 只保留一份 AnyRouter 插件，停用旧份，避免重复 cron。JS 已使用 `?v=5-20261130` 避开旧 URL 缓存；更新规则后停用再启用。
+3. 手动运行 `AnyRouter v5 手动签到`。站点关闭时不需要重新登录，先确认收到“站点已关闭签到”。
+4. 默认 cron 为**手机本地时间 08:35**；`action=checkin` 才检查并签到，`capture` 仅等待捕获，`clear` 只清本机缓存，不调用退出/撤销接口。
 
-也可以在插件参数里手动填 `session`（值或整条 Cookie）与 `new_api_user`，跳第 3 步。
+### 隔日自动运行：个人访问令牌（PAT）
 
-## 通知
+若站点网页开放“个人访问令牌 / Access Tokens”，由用户在网页自行创建 `nap_` 开头的 PAT，权限只选 `profile:read`、`wallet:read`、`wallet:write`，填写插件 `pat` 参数。**不是 `sk-` 开头的模型 API Key，不要发到聊天或仓库。**
 
-抓凭证和签到是两条独立通知，都需要：
+`wallet:write` 不只允许签到，也属于钱包写权限；请妥善保管，选择合适过期时间，不再用时到网页撤销。本站是否开放 PAT 创建界面、真实账号 PAT 调用尚未验证；没有该入口时不能保证无人值守。
 
-| 时机 | 通知 |
-|---|---|
-| 第一次抓到你**登录后**的凭证 | `✅ 已抓取凭证 · 用户 <id>` |
-| 换了另一个账号登录 | `🔄 已切换账号 · 用户 <id>` |
-| 登录态变了（session 轮换）且距上次提醒超 12 小时 | `✅ 凭证已更新 · 用户 <id>` |
-| session 轮换但在 12 小时内 | **不发通知**，静默更新，聊天列表不会刷屏 |
-| 未登录时浏览站点（游客 session） | **完全不抓、不存、不通知** |
-| 每天 cron | `✅ 签到成功` + 服务端文案 + 余额 / 已用 |
-| 已经签过 | `ℹ️ 今日已签到` |
-| 凭证过期 | `❌ 凭证失效 HTTP 401`，重新登录一次即可 |
-| cron 时还没抓到凭证 | `❌ 未配置 · 缺少 Cookie` |
-| WAF 变更 | `❌ WAF 挑战解析失败`，说明站点换了防护方案 |
-| 网络失败 | `❌ 网络错误` / `❌ 签到请求失败` |
+### 临时使用：成功响应捕获
 
-抓取规则（v4）：只有同一个请求里**同时**出现「长度 ≥16 的 `session`」和「数字 `New-Api-User`」才算登录态，两者缺一即忽略——没登录时站点也会下发游客 `session`，那种不会被当成凭证。
+开启 `anyrouter.top` 的 MITM 并信任证书，在 Safari 正常登录、刷新页面。v5 只监听登录/续期/self 的成功响应，身份明确后将短期 Bearer 存进 Loon 本地，不投递第三方。抓取本身不会签到或主动续期。
 
-## 抓不到凭证时
+上游 access 默认约 15 分钟，**捕获一次短期 Bearer 不等于可隔日运行**。遇到过期时插件提示重新配置 PAT 或刷新网页，不反复登录、不重放浏览器 refresh。PAT 手填不需要 MITM 读取账号凭证；若 WAF 挡住 API，仍须在同设备网页正常验证并刷新。
 
-- 确认 MitM 开启、证书已信任；
-- 确认访问的是 `anyrouter.top`（HTTPS），并且页面确实发起了 `/api/user/self` 之类的请求；
-- 仍然不行就手动填 `session`：Safari 开发者工具或 Loon 的请求记录里复制 `Cookie` 里 `session=` 的那一段。
+## 文件、测试与证据
 
-## 已知限制
+- `anyrouter-checkin.lpx`：v5 参数、成功响应捕获、cron、generic；`#!author=thyself`。
+- `anyrouter.js`：限定 `https://anyrouter.top` 请求，拒绝自动重定向，验证 TLS；仅发送 Bearer 及白名单 WAF Cookie，不发送旧 session、refresh 或 New-Api-User。
+- `tests/anyrouter.test.cjs`：Node 内置测试 + Loon 运行环境替身，**全部假凭证，不访问站点、不实际签到**。
 
-- 只做了签到 + 余额查询，不涉及 API 调用。
-- 站点若把 WAF 从阿里云换成别的方案（Cloudflare、EdgeOne 自研挑战），脚本的 eval 办法会失效，需要重写解法。
-- 未在真机跑过真实账号（没有你的 session），401 链路已本地验证；首次使用请手动点一次 cron 确认通知。
+```sh
+node --check anyrouter/anyrouter.js
+node --test anyrouter/tests/anyrouter.test.cjs
+python3 /var/minis/skills/loon-dev/scripts/loon_lint.py anyrouter/anyrouter-checkin.lpx
+```
+
+协议依据：上游 [QuantumNous/new-api](https://github.com/QuantumNous/new-api)，核对提交 `04dfcbb` 的 `router/api-router.go`、`middleware/auth.go`、`middleware/access_token_routes.go`、`web/src/features/profile/api.ts`，并对照本站当前公开前端认证代码。只能证明所检查字段一致，**不能断言整个站点部署与上游完全相同**。
+
+验证边界：本地回归、插件静态校验、公开 status 已检查；未使用真实账号执行新版签到、PAT、WAF 放行或隔日自然运行。站点关闭时不可能验证到账，不承诺永久免登录。
+
+
+历史致谢：v3/v4 挑战思路参考 823302271/custom-clash 和 wujunjr/anyrouter-checkin；v5 不再执行远程挑战脚本。

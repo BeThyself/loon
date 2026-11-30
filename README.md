@@ -13,7 +13,7 @@
 | 微博净化[墨鱼版] | [`weibo/WeiboEnhanced.plugin`](weibo/WeiboEnhanced.plugin) | 微博去广告、精简信息流、去开屏 | 自动 | 作者 CDN（跟随上游更新） |
 | 麦片屏幕翻译 会员解锁 | [`mppmfy/MaipianVIP.plugin`](mppmfy/MaipianVIP.plugin) | 把会员 / 剩余次数接口改写成永久高级订阅（仅本地展示，不涉及真实付费） | 自动 | 本仓库 |
 | 小黑盒签到 | [`heybox/heybox-checkin.lpx`](heybox/heybox-checkin.lpx) | 抓 Cookie，每天 08:20 自动签到领 20 H 币 | cron + 首次打开签到页 | 本仓库 |
-| AnyRouter 每日签到 | [`anyrouter/anyrouter-checkin.lpx`](anyrouter/anyrouter-checkin.lpx) | 自动过阿里云 WAF 挑战，每天 08:35 签到，通知带余额 | cron + 首次登录网页 | 本仓库 |
+| AnyRouter 每日签到 v5 | [`anyrouter/anyrouter-checkin.lpx`](anyrouter/anyrouter-checkin.lpx) | 新版 New API Bearer + checkin，先检测开关；关闭/验证码时停止。每天本地 08:35，隔日运行推荐个人访问令牌；不轮换浏览器 refresh、不执行远程挑战 JS | cron + 成功认证响应捕获 | 本仓库 |
 | AgentRouter 每日签到 | [`agentrouter/agentrouter-checkin.lpx`](agentrouter/agentrouter-checkin.lpx) | Cookie / 密码双模式，每天 09:00 签到（本机已改由服务器跑，插件留作备用） | cron + 首次登录网页 | 本仓库 |
 | 随时跑路 刷新凭证 v8 | [`runanytime/runanytime-capture.lpx`](runanytime/runanytime-capture.lpx) | 从成功认证响应独立保存刷新 Cookie，防止普通请求覆盖；捕获端仅保存；服务器每天北京时间 09:02～09:12 自动续期并签到，隔日稳定性观察中 | 登录/刷新成功响应 + 手动自检 | 本仓库源码 / 自家 VPS 托管 |
 | NodeSeek 链接跳 App | [`nodeseek-jump/nodeseek-jump.lpx`](nodeseek-jump/nodeseek-jump.lpx) | 防循环 v2：仅放行根地址 Referer 保护正文；帖子 Referer 仍可 302 到 NS Connect（需 v1.5.0+） | 非根 Referer 的 GET 帖子链接 | 内嵌于 lpx |
@@ -51,7 +51,8 @@ QuickSearch/  QuickSearch.lpx
 weibo/        WeiboEnhanced.plugin
 mppmfy/       MaipianVIP.plugin · mppmfy.response.js
 heybox/       heybox-checkin.lpx · heybox.js
-anyrouter/    anyrouter-checkin.lpx · anyrouter.js
+anyrouter/    anyrouter-checkin.lpx · anyrouter.js · tests/anyrouter.test.cjs
+              （v5 迁移、PAT 权限与验证范围见目录 README）
 agentrouter/  agentrouter-checkin.lpx · agentrouter_checkin.js
 runanytime/   runanytime-capture.lpx · runanytime-capture.js
               auth_store.py · auth_probe.py · receiver.py · checkin.py
@@ -89,7 +90,7 @@ testflight/   testflight.loon.lpx · testflight.loon.js · tests/run.js
 - `QuickSearch` — 可莉 Kelee 的 `QuickSearch.lpx`（https://kelee.one/Tool/Loon/Lpx/QuickSearch.lpx ），原版 7 条命令原样保留，另外补了「关键词在前」的语序与若干 App 内搜索
 - `weibo` — 墨鱼（ddgksf2013）的 QuantumultX 远程重写，转成 Loon 语法
 - `heybox` — [MaYIHEI/paperclip](https://github.com/MaYIHEI/paperclip) 的 `app/heybox/heybox.js`，逻辑未改
-- `anyrouter` — WAF 挑战思路参考 [823302271/custom-clash](https://github.com/823302271/custom-clash) 与 [wujunjr/anyrouter-checkin](https://github.com/wujunjr/anyrouter-checkin)；固定混淆表已被站点随机化，本仓库改为沙盒 eval 现算
+- `anyrouter` — v5 协议依据 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 的 `04dfcbb` 路由、认证与 profile API；历史 v3/v4 挑战思路参考 [823302271/custom-clash](https://github.com/823302271/custom-clash) 与 [wujunjr/anyrouter-checkin](https://github.com/wujunjr/anyrouter-checkin)，v5 已移除远程 JS eval，遇到验证交由用户正常完成
 - `agentrouter` — 基于 [ddgksf2013/Scripts](https://github.com/ddgksf2013/Scripts) 的 `agentrouter_checkin.js` 改造，新增 Cookie 模式、验证码页判读与请求头补全
 - `runanytime` — PoW 求解与站点适配参考 [Auroraee/checkin-pilot](https://github.com/Auroraee/checkin-pilot)、[wangwingzero/sign-in](https://github.com/wangwingzero/sign-in)
 - `nodeseek-jump` — 思路同常见的 Telegram 重定向插件（`t.me` → `tg://resolve`），换成 NS Connect 的 scheme；深链格式与 App 侧实现见 [tyrad/nodeseek#19](https://github.com/tyrad/nodeseek/pull/19)
