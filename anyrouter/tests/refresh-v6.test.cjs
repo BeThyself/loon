@@ -505,8 +505,8 @@ test('capture diagnostic distinguishes absent, missing, scope, sid, format, dupl
   const cases=[
     [{},'CAP_NO_SET_COOKIE'],
     [{'Set-Cookie':'new_api_has_session=1; Path=/'},'CAP_REFRESH_NOT_FOUND'],
-    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/other'},'CAP_SCOPE'],
-    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/api/user/auth; Domain=evil.invalid'},'CAP_SCOPE'],
+    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/other'},'CAP_SCOPE_PATH'],
+    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/api/user/auth; Domain=evil.invalid'},'CAP_SCOPE_DOMAIN'],
     [{'Set-Cookie':'new_api_refresh=anotherSid.fixtureSecret; Path=/api/user/auth'},'CAP_SID'],
     [{'Set-Cookie':'new_api_refresh=fixtureSid.bad.secret; Path=/api/user/auth'},'CAP_FORMAT'],
     [{'Set-Cookie':['new_api_refresh='+ROTATED+'; Path=/api/user/auth','new_api_refresh='+REFRESH+'; Path=/api/user/auth']},'CAP_DUPLICATE'],
@@ -517,7 +517,7 @@ test('capture diagnostic distinguishes absent, missing, scope, sid, format, dupl
     const r=await run({args:{action:'capture'},store,...browser(bundle(),headers)});
     const output=r.notes.flat().join(' ')+' '+r.logs.join(' ');
     assert.ok(output.includes(reason),reason);
-    assert.ok(output.includes('v6.1'));
+    assert.ok(output.includes('v6.2'));
     for(const secret of [ROTATED,REFRESH,ACCESS,NEXT,'anotherSid','fixtureSecret','evil.invalid'])assert.ok(!output.includes(secret),'leaked '+secret);
     assert.equal(r.calls.length,0);
     if(reason!=='CAP_DELETED')assert.deepEqual(store,before);
@@ -544,4 +544,87 @@ test('request Set-Cookie lookalikes and matching spent request values never auth
   b.request.headers['Set-Cookie']='new_api_refresh='+ROTATED+'; Path=/api/user/auth';
   const r=await run({args:{action:'capture'},store,...b});assert.deepEqual(store,before);
   assert.ok(r.notes.flat().join(' ').includes('CAP_NO_SET_COOKIE'));
+});
+
+// RFC 6265 scope regressions: broader paths must cover the exact refresh endpoint.
+test('RFC parent and trailing-slash cookie paths are accepted and preserved', async () => {
+  for (const cookiePath of ['/', '/api', '/api/', '/api/user', '/api/user/', '/api/user/auth', '/api/user/auth/', '/api/user/auth/refresh']) {
+    for (const domain of ['', '; Domain=.anyrouter.top', '; Domain=ANYROUTER.TOP']) {
+      const r = await run({args:{action:'capture'}, ...browser(bundle(), {'Set-Cookie':`new_api_refresh=${ROTATED}; Path=${cookiePath}${domain}; Max-Age=86400; HttpOnly; Secure`})});
+      const saved=read(r.store);
+      assert.equal(saved.refresh.value,ROTATED);
+      assert.equal(saved.refresh.path,cookiePath,'preserve server scope, never replace it with a hard-coded scope');
+      assert.equal(r.calls.length,0);
+    }
+  }
+});
+test('path inference uses actual request path, ignores query text, and applies RFC default-path', async () => {
+  for (const [endpoint, attr, expected] of [
+    ['/api/user/login','','/api/user'],
+    ['/api/user/login/verify?code=NEVER_ECHO','','/api/user/login'],
+    ['/api/user/auth/refresh','','/api/user/auth'],
+    ['/api/user/login','; Path=invalid-relative','/api/user'],
+    ['/api/user/login?next=/auth/refresh','','/api/user']
+  ]) {
+    const b=browser(bundle(),{'Set-Cookie':`new_api_refresh=${ROTATED}${attr}; Max-Age=86400`});b.request.url=BASE+endpoint;
+    const r=await run({args:{action:'capture'},...b});
+    if(expected==='/api/user/login')assert.equal(r.store[KEY],undefined,'default login subpath must not be widened');
+    else assert.equal(read(r.store).refresh.path,expected);
+  }
+  const b=browser(bundle(),{'Set-Cookie':`new_api_refresh=${ROTATED}; Max-Age=86400`});b.request.url=BASE+'/api/oauth/linuxdo?next=/auth/refresh';
+  const r=await run({args:{action:'capture'},...b});assert.equal(r.store[KEY],undefined,'OAuth default path does not cover the refresh endpoint');
+});
+test('RFC path matching rejects prefix lookalikes and non-covering descendants', async () => {
+  for(const p of ['/ap','/api/use','/api/user/aut','/api/user/auth/ref','/api/user/auth/refresh/','/api/user/auth/refresh/child','/api/user/auth/../auth','/%61pi','/other']) {
+    const store=seeded(),before=clone(store);
+    const r=await run({args:{action:'capture'},store,...browser(bundle(),{'Set-Cookie':`new_api_refresh=${ROTATED}; Path=${p}; Max-Age=86400`})});
+    assert.deepEqual(store,before);assert.equal(r.calls.length,0);
+    assert.ok(r.notes.flat().join(' ').includes('CAP_SCOPE_PATH'));
+  }
+});
+test('foreign cookie domains stay rejected even when path is broad', async () => {
+  for(const d of ['top','evil.invalid','anyrouter.top.evil.invalid','evilanyrouter.top','sub.anyrouter.top','anyrouter.top.']) {
+    const store=seeded(),before=clone(store);
+    const r=await run({args:{action:'capture'},store,...browser(bundle(),{'Set-Cookie':`new_api_refresh=${ROTATED}; Domain=${d}; Path=/; Max-Age=86400`})});
+    assert.deepEqual(store,before);assert.equal(r.calls.length,0);
+    const output=r.notes.flat().join(' ')+r.logs.join(' ');
+    assert.ok(output.includes('CAP_SCOPE_DOMAIN'));assert.ok(!output.includes(d+'.secret'));
+    assert.ok(!output.includes(ROTATED));
+  }
+});
+test('renewal sends root-scoped credential only to refresh and preserves rotated root scope', async () => {
+  for(const p of ['/', '/api/user', '/api/user/auth/', '/api/user/auth/refresh']) {
+    const store=seeded({refresh:{value:REFRESH,path:p,expires_at:NOW+86400000}});
+    const result=await run({args:{action:'verify_refresh'},store,responses:{'post /api/user/auth/refresh':[rotation({headers:{'Set-Cookie':`new_api_refresh=${ROTATED}; Path=${p}; Max-Age=86400`},inspect(o){assert.ok(header(o,'Cookie').includes('new_api_refresh='+REFRESH));assert.equal(header(o,'Authorization'),undefined);}})]}});
+    assert.equal(result.calls.filter(isRefresh).length,1);assert.equal(read(store).refresh.path,p);assert.equal(read(store).refresh.value,ROTATED);
+    for(const call of result.calls.filter(c=>!isRefresh(c)))assert.ok(!(header(call,'Cookie')||'').includes('new_api_refresh='));
+    noCheckinPost(result);
+  }
+});
+test('invalid persisted scope never authorizes refresh traffic', async () => {
+  for(const p of ['/api/user/auth/ref','/other','/api/user/auth/refresh/']) {
+    const store=seeded({refresh:{value:REFRESH,path:p,expires_at:NOW+86400000}});
+    const result=await run({args:{action:'verify_refresh'},store});
+    assert.equal(result.calls.filter(isRefresh).length,0);assert.equal(read(store).refresh.value,REFRESH);
+  }
+});
+test('broad and narrow refresh cookies conflict instead of choosing a value by accident', async () => {
+  const store=seeded(),before=clone(store);
+  const r=await run({args:{action:'capture'},store,...browser(bundle(),{'Set-Cookie':[`new_api_refresh=${ROTATED}; Path=/; Max-Age=86400`,`new_api_refresh=${REFRESH}; Path=/api/user/auth; Max-Age=86400`]})});
+  assert.deepEqual(store,before);assert.ok(r.notes.flat().join(' ').includes('CAP_DUPLICATE'));
+});
+test('root-scoped deletion blocks the owned refresh without restoring its request value', async () => {
+  const store=seeded({refresh:{value:REFRESH,path:'/',expires_at:NOW+86400000}});
+  const r=await run({args:{action:'verify_refresh'},store,responses:{'post /api/user/auth/refresh':[rotation({headers:{'Set-Cookie':'new_api_refresh=; Path=/; Max-Age=0'}})]}});
+  assert.equal(read(store).blocked,true);assert.equal(read(store).refresh.value,undefined);noCheckinPost(r);
+});
+
+test('duplicate refresh names across paths are rejected as ambiguous', async () => {
+  const store=seeded(),before=clone(store);
+  const r=await run({args:{action:'capture'},store,...browser(bundle(),{'Set-Cookie':[
+    `new_api_refresh=${ROTATED}; Path=/api/user/auth; Max-Age=86400`,
+    `new_api_refresh=${REFRESH}; Path=/; Max-Age=86400`
+  ]})});
+  assert.deepEqual(store,before);
+  assert.ok(r.notes.flat().join(' ').includes('CAP_DUPLICATE'));
 });

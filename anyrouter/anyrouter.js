@@ -1,5 +1,5 @@
 /*
- * AnyRouter 每日签到 · Loon · v6.1 (2026-12-02)
+ * AnyRouter 每日签到 · Loon · v6.2 (2026-12-02)
  * Fix New API migration: /api/user/checkin + Bearer, status-first fail-closed.
  * Explicit capture hands one rotating refresh session to Loon exclusively.
  * New refresh is persisted before self; uncertain outcomes are never replayed.
@@ -189,6 +189,19 @@ function cookieRecord(line) {
   }
   return r;
 }
+// RFC 6265 section 5.1.4: compare literal paths at slash boundaries.
+// The only destination for refresh remains this exact trusted HTTPS endpoint.
+function refreshPathMatches(cookiePath) {
+  var target='/api/user/auth/refresh';
+  if(typeof cookiePath!=='string'||cookiePath.charAt(0)!=='/'||cookiePath.length>2048||/[\x00-\x1f\x7f]/.test(cookiePath))return false;
+  return cookiePath===target || target.indexOf(cookiePath)===0 &&
+    (cookiePath.slice(-1)==='/' || target.charAt(cookiePath.length)==='/');
+}
+function authDefaultCookiePath(url) {
+  var path=String(url||'').slice(BASE.length).split(/[?#]/)[0];
+  var slash=path.lastIndexOf('/');
+  return path.charAt(0)==='/'&&slash>0?path.slice(0,slash):'/';
+}
 function refreshCookie(headers,sid,defaultPath,fallbackExpiry) {
   var d=cookieDiagnostics(headers,sid,defaultPath,fallbackExpiry);
   return d.cookie || (d.reason==='CAP_NO_SET_COOKIE'||d.reason==='CAP_REFRESH_NOT_FOUND'?null:{invalid:true});
@@ -197,13 +210,14 @@ function cookieDiagnostics(headers,sid,defaultPath,fallbackExpiry) {
   var raw=setCookieLines(headers),sawHeader=false;
   for(var k in (headers||{})) if(Object.prototype.hasOwnProperty.call(headers,k)&&k.toLowerCase()==='set-cookie')sawHeader=true;
   if(!sawHeader)return {cookie:null,reason:'CAP_NO_SET_COOKIE'};
-  var found=[],nameSeen=false,scopeError=false,sidError=false,formatError=false,now=Date.now();
+  var found=[],nameSeen=false,domainError=false,pathError=false,sidError=false,formatError=false,now=Date.now();
   for(var q=0;q<raw.length;q++) {
     var c=cookieRecord(raw[q]);if(!c||c.name!=='new_api_refresh')continue;
     nameSeen=true;
     var domain=String(c.attrs.domain||'anyrouter.top').toLowerCase().replace(/^\./,'');
-    var path=c.attrs.path||defaultPath;
-    if(domain!=='anyrouter.top'||path!=='/api/user/auth'){scopeError=true;continue;}
+    var path=c.attrs.path&&c.attrs.path.charAt(0)==='/'?c.attrs.path:defaultPath;
+    if(domain!=='anyrouter.top'){domainError=true;continue;}
+    if(!refreshPathMatches(path)){pathError=true;continue;}
     var expiry=Number(fallbackExpiry)||0;
     if(c.attrs.expires!==undefined&&isFinite(Date.parse(c.attrs.expires)))expiry=Date.parse(c.attrs.expires);
     if(/^-?\d+$/.test(String(c.attrs['max-age'])))expiry=now+Math.min(Number(c.attrs['max-age']),30*86400)*1000;
@@ -212,13 +226,14 @@ function cookieDiagnostics(headers,sid,defaultPath,fallbackExpiry) {
     var dot=c.value.indexOf('.');
     if(!safeText(c.value,8192)||dot<1||dot===c.value.length-1||c.value.indexOf('.',dot+1)>=0){formatError=true;found.push({invalid:true});continue;}
     if(c.value.slice(0,dot)!==sid){sidError=true;found.push({invalid:true});continue;}
-    found.push({value:c.value,expires_at:expiry,path:'/api/user/auth'});
+    found.push({value:c.value,expires_at:expiry,path:path,domain:domain});
   }
   if(found.length>1)return {cookie:null,reason:'CAP_DUPLICATE'};
   if(found.length===1&&found[0].deleted)return {cookie:found[0],reason:'CAP_DELETED'};
   if(found.length===1&&found[0].invalid)return {cookie:null,reason:sidError?'CAP_SID':'CAP_FORMAT'};
   if(found.length===1)return {cookie:found[0],reason:''};
-  if(scopeError)return {cookie:null,reason:'CAP_SCOPE'};
+  if(domainError)return {cookie:null,reason:'CAP_SCOPE_DOMAIN'};
+  if(pathError)return {cookie:null,reason:'CAP_SCOPE_PATH'};
   if(sidError)return {cookie:null,reason:'CAP_SID'};
   if(formatError)return {cookie:null,reason:'CAP_FORMAT'};
   return {cookie:null,reason:nameSeen?'CAP_FORMAT':'CAP_REFRESH_NOT_FOUND'};
@@ -227,13 +242,14 @@ function captureFailure(reason) {
   var messages={
     CAP_NO_SET_COOKIE:'Loon 未提供响应 Set-Cookie 头。请确认插件已更新重导、MITM 开启且捕获的是登录/刷新响应。',
     CAP_REFRESH_NOT_FOUND:'响应头中没有 new_api_refresh；可能捕获到的不是认证完成响应。',
-    CAP_SCOPE:'找到了 refresh，但 Domain/Path 与 /api/user/auth 不匹配，未保存。',
+    CAP_SCOPE_DOMAIN:'refresh 的 Domain 不是受信任的 anyrouter.top，已拒绝；无需重复登录，只回报此错误码。',
+    CAP_SCOPE_PATH:'refresh 的有效 Path 不能覆盖固定刷新接口，已拒绝；无需重复登录，只回报此错误码。',
     CAP_SID:'refresh 所属会话与认证响应 sid 不一致，未保存。',
     CAP_FORMAT:'refresh 格式无效，未保存。',
     CAP_DUPLICATE:'响应含多个冲突 refresh Cookie，未保存。',
     CAP_DELETED:'站点明确删除了 refresh Cookie；不会保存或回退到请求旧值。'
   };
-  return fail('⚠️ 未捕获完整刷新凭证','v6.1 捕获 · '+reason,messages[reason]||'凭证响应不完整，未保存。');
+  return fail('⚠️ 未捕获完整刷新凭证','v6.2 捕获 · '+reason,messages[reason]||'凭证响应不完整，未保存。');
 }
 function wafFromResponse(headers, old) {
   var values={}, parts=wafCookies(old).split(';');
@@ -255,11 +271,11 @@ function capture() {
   if(!resp || !/^https:\/\/anyrouter\.top\/api\/(?:user\/(?:login(?:\/(?:2fa|verify|passkey\/finish))?|auth\/refresh|passkey\/login\/finish)|oauth\/(?:linuxdo|github|discord|oidc|telegram|wechat))(?:\?|$)/.test(req.url || ''))return finish({});
   var j=parseJSON(String(resp.body || '')), d=j && j.data;
   if(Number(resp.status || resp.statusCode)!==200 || !j || j.success!==true || !authBundle(d))return finish({});
-  var diagnostic=cookieDiagnostics(resp.headers,d.session.sid,req.url.indexOf('/auth/refresh')>=0?'/api/user/auth':req.url.indexOf('/api/oauth/')>=0?'/api/oauth':'/api/user',Number(d.session.expires_at)*1000), rf=diagnostic.cookie;
+  var diagnostic=cookieDiagnostics(resp.headers,d.session.sid,authDefaultCookiePath(req.url),Number(d.session.expires_at)*1000), rf=diagnostic.cookie;
   // This deployment rotates on every successful refresh. A missing response cookie
   // must NOT fall back to the already-spent request cookie.
   var raw=rawSession(), old=parseJSON(raw)||{};
-  if(old.inflight || Number((parseJSON($persistentStore.read(K_LOCK)||'')||{}).until)>Date.now())return fail('⚠️ 正在运行','v6.1 捕获','等待至少3分钟无任务后，必要时 clear 再重新交接。');
+  if(old.inflight || Number((parseJSON($persistentStore.read(K_LOCK)||'')||{}).until)>Date.now())return fail('⚠️ 正在运行','v6.2 捕获','等待至少3分钟无任务后，必要时 clear 再重新交接。');
   if(rf && rf.deleted && old.sid===d.session.sid && String(old.uid)===String(d.user.id) && !old.inflight) {
     old.refresh={path:'/api/user/auth',expires_at:0};old.blocked=true;saveSession(old,raw);
     return captureFailure('CAP_DELETED');
@@ -271,34 +287,34 @@ function capture() {
     refresh:rf,ua:ua,waf:wafFromResponse(resp.headers,wafCookies(hget(req.headers,'Cookie'))),
     captured_at:Date.now(),blocked:false,inflight:false};
   var stable=old.uid===s.uid && old.sid===s.sid && old.refresh && old.refresh.value===rf.value && !old.blocked;
-  if(!saveSession(s,raw))return fail('❌ 刷新凭证保存失败','v6.1 捕获','请勿认为已完成交接。');
+  if(!saveSession(s,raw))return fail('❌ 刷新凭证保存失败','v6.2 捕获','请勿认为已完成交接。');
   var last=Number($persistentStore.read(K_NOTIFIED))||0;
   if(!stable && (old.uid!==s.uid || old.sid!==s.sid || !last || Date.now()-last>=NOTIFY_GAP)) {
-    notify('✅ 长效刷新凭证已保存','v6.1 · 尚未验证续期','立即关闭本会话网页（不要点退出），改 action=verify_refresh 验证；之后勿继续使用该浏览器会话。');
+    notify('✅ 长效刷新凭证已保存','v6.2 · 尚未验证续期','立即关闭本会话网页（不要点退出），改 action=verify_refresh 验证；之后勿继续使用该浏览器会话。');
     write(K_NOTIFIED,Date.now());
   }
   finish({});
 }
 function withLease(fn) {
   var lock=parseJSON($persistentStore.read(K_LOCK)||'')||{};
-  if(Number(lock.until)>Date.now())return fail('ℹ️ 已有任务运行','v6.1','本轮不重复请求。');
+  if(Number(lock.until)>Date.now())return fail('ℹ️ 已有任务运行','v6.2','本轮不重复请求。');
   LEASE=nonce();
-  if(!write(K_LOCK,JSON.stringify({owner:LEASE,until:Date.now()+150000})))return fail('❌ 无法取得运行锁','v6.1','本轮停止。');
+  if(!write(K_LOCK,JSON.stringify({owner:LEASE,until:Date.now()+150000})))return fail('❌ 无法取得运行锁','v6.2','本轮停止。');
   // Loon has no atomic CAS. Delayed read-back reduces overlap; inflight marker additionally
   // prevents refresh reuse across interrupted runs. This is not a cross-process mutex.
   setTimeout(function(){
     var c=parseJSON($persistentStore.read(K_LOCK)||'')||{};
-    if(c.owner!==LEASE){LEASE='';return fail('ℹ️ 任务重叠已停止','v6.1','未发送请求。');}
+    if(c.owner!==LEASE){LEASE='';return fail('ℹ️ 任务重叠已停止','v6.2','未发送请求。');}
     fn();
   },150);
 }
-function blockedMessage() {return fail('⚠️ 独占会话需重新交接','v6.1 · 未重放旧 refresh','上次续期结果未知/任务中断：等待至少3分钟无任务后，用 clear 清本机状态，再切 capture 重新登录交接；勿重放旧 refresh。');}
+function blockedMessage() {return fail('⚠️ 独占会话需重新交接','v6.2 · 未重放旧 refresh','上次续期结果未知/任务中断：等待至少3分钟无任务后，用 clear 清本机状态，再切 capture 重新登录交接；勿重放旧 refresh。');}
 function renew(cb) {
   var raw=rawSession(), s=parseJSON(raw)||{}, rf=s.refresh;
   if(s.blocked || s.inflight)return blockedMessage();
   if(Number(s.retry_after)>Date.now())return fail('⚠️ 续期限流等待','刷新凭证','尚未到服务端允许重试时间，本轮不发请求。');
-  if(!rf || !safeText(rf.value,8192) || !safeText(s.sid,256) || rf.value.indexOf(s.sid+'.')!==0 || rf.value.slice(s.sid.length+1).indexOf('.')>=0 || rf.path!=='/api/user/auth')return fail('❌ 缺少长效刷新凭证','v6.1','旧 v5 只有短期 Bearer；需按 capture 模式重新交接。');
-  if(Number(rf.expires_at)>0 && Number(rf.expires_at)<=Date.now())return fail('⚠️ 刷新凭证已到期','v6.1','重新登录捕获；不发送过期 Cookie。');
+  if(!rf || !safeText(rf.value,8192) || !safeText(s.sid,256) || rf.value.indexOf(s.sid+'.')!==0 || rf.value.slice(s.sid.length+1).indexOf('.')>=0 || !refreshPathMatches(rf.path) || rf.domain!==undefined && rf.domain!=='anyrouter.top')return fail('❌ 缺少长效刷新凭证','v6.2','旧 v5 只有短期 Bearer；需按 capture 模式重新交接。');
+  if(Number(rf.expires_at)>0 && Number(rf.expires_at)<=Date.now())return fail('⚠️ 刷新凭证已到期','v6.2','重新登录捕获；不发送过期 Cookie。');
   s.inflight=true;
   if(!saveSession(s,raw))return fail('❌ 无法保存续期标记','刷新凭证','未发出刷新请求。');
   var marked=rawSession();
@@ -332,14 +348,14 @@ function validToken(t) { return typeof t === "string" && /^[A-Za-z0-9._~-]{16,81
 /* ---------------- v6: status -> renew if needed -> self -> one checkin ---------------- */
 function run() {
   var action=arg('action') || 'checkin';
-  if(action==='capture' || action==='login')return fail('ℹ️ 等待完整刷新凭证','v6.1 捕获模式','仅捕获成功登录/刷新响应；完成后关闭该网页，不点退出，再改 verify_refresh。');
-  if(['checkin','inspect','verify_refresh','clear'].indexOf(action)<0)return fail('❌ 未知运行模式','v6.1','请检查插件 action 参数。');
+  if(action==='capture' || action==='login')return fail('ℹ️ 等待完整刷新凭证','v6.2 捕获模式','仅捕获成功登录/刷新响应；完成后关闭该网页，不点退出，再改 verify_refresh。');
+  if(['checkin','inspect','verify_refresh','clear'].indexOf(action)<0)return fail('❌ 未知运行模式','v6.2','请检查插件 action 参数。');
   if(action!=='clear' && !arg('pat').trim() && session().inflight)return blockedMessage();
   withLease(function(){
     if(action==='clear') {
       var keys=[K_V6,K_AUTH,K_WAF,K_CK,K_UID,K_TS,K_NOTIFIED],ok=true;
       for(var i=0;i<keys.length;i++)if(!write(keys[i],''))ok=false;
-      return fail(ok?'🧹 已清除本地凭证':'❌ 清除未完全成功','v6.1 · 未撤销网页会话','pat 参数需另行清空；没有调用退出或会话撤销接口。');
+      return fail(ok?'🧹 已清除本地凭证':'❌ 清除未完全成功','v6.2 · 未撤销网页会话','pat 参数需另行清空；没有调用退出或会话撤销接口。');
     }
     call('GET','/api/status','',function(err,r){
       if(err || !good(r))return failure(err,r,'站点状态');
@@ -347,15 +363,15 @@ function run() {
       if(Number(flags.quota_per_unit)>0 && isFinite(Number(flags.quota_per_unit)))QUOTA_UNIT=Number(flags.quota_per_unit);
       // Verification never submits checkin, even when checkin is disabled or protected.
       if(action!=='verify_refresh') {
-        if(flags.checkin_enabled===false)return fail('ℹ️ 站点已关闭签到','v6.1 · 未提交签到','checkin_enabled=false；不是 Cookie 失效。');
-        if(flags.checkin_enabled!==true)return fail('⚠️ 站点状态未确认','v6.1 · 未提交签到','缺少明确的签到开关，停止本轮。');
-        if(flags.turnstile_check===true)return fail('⚠️ 需要人工验证','v6.1 · 未提交签到','请在另一个独立网页会话处理；不要重新打开已交给 Loon 的旧会话。');
-        if(flags.turnstile_check!==false)return fail('⚠️ 验证配置未确认','v6.1 · 未提交签到','缺少验证码配置，停止本轮。');
+        if(flags.checkin_enabled===false)return fail('ℹ️ 站点已关闭签到','v6.2 · 未提交签到','checkin_enabled=false；不是 Cookie 失效。');
+        if(flags.checkin_enabled!==true)return fail('⚠️ 站点状态未确认','v6.2 · 未提交签到','缺少明确的签到开关，停止本轮。');
+        if(flags.turnstile_check===true)return fail('⚠️ 需要人工验证','v6.2 · 未提交签到','请在另一个独立网页会话处理；不要重新打开已交给 Loon 的旧会话。');
+        if(flags.turnstile_check!==false)return fail('⚠️ 验证配置未确认','v6.2 · 未提交签到','缺少验证码配置，停止本轮。');
       }
       var configured=arg('pat').trim();
       if(configured) {
-        if(action==='verify_refresh')return fail('⚠️ 验证入口不使用 PAT','v6.1','请清空 pat 才能验证独占 refresh；PAT 优先的日常模式不需要续期。');
-        if(!validToken(configured) || configured.indexOf('nap_')!==0)return fail('❌ 需要新版认证','v6.1','pat 必须是 nap_ 开头的个人访问令牌。');
+        if(action==='verify_refresh')return fail('⚠️ 验证入口不使用 PAT','v6.2','请清空 pat 才能验证独占 refresh；PAT 优先的日常模式不需要续期。');
+        if(!validToken(configured) || configured.indexOf('nap_')!==0)return fail('❌ 需要新版认证','v6.2','pat 必须是 nap_ 开头的个人访问令牌。');
         return verifyUser(configured,null,false,action);
       }
       var s=session();
@@ -376,7 +392,7 @@ function verifyUser(token,expected,mayRefresh,action) {
     }
     if(err || !good(r))return failure(err,r,REFRESHED?'续期后验证身份':'验证登录状态');
     var user=r.json.data;
-    if(!user || !/^[1-9]\d*$/.test(String(user.id)) || expected && String(user.id)!==String(expected.uid))return fail('❌ 身份校验失败','v6.1 · 未提交签到','返回的账号与独占会话不一致，已停止。');
+    if(!user || !/^[1-9]\d*$/.test(String(user.id)) || expected && String(user.id)!==String(expected.uid))return fail('❌ 身份校验失败','v6.2 · 未提交签到','返回的账号与独占会话不一致，已停止。');
     if(action==='verify_refresh')return report('✅ 续期验证通过',user,'新 refresh 已保存，账号验证通过；本次未查询或提交签到。');
     checkin(token,user);
   });
@@ -411,7 +427,7 @@ function checkin(token, user) {
 }
 function report(title, user, line) {
   if (user) line += " · 余额 " + money(user.quota) + " · 已用 " + money(user.used_quota);
-  notify(title, "v6.1", line);
+  notify(title, "v6.2", line);
   finish();
 }
 if (typeof $request !== "undefined" && $request) capture();
