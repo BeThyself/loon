@@ -1,55 +1,62 @@
-# AnyRouter 每日签到 v5（Loon）
+# AnyRouter 每日签到 v6（Loon）
 
-> **2026-11-30 现场核验**：公开 `GET /api/status` 返回 `version=v1.0.0-rc.52`、`checkin_enabled=false`、`turnstile_check=false`。这是当时状态，不承诺之后不变；v5 每次运行重新检查。当前应提示 `[AnyRouter] ℹ️ 站点已关闭签到`，不是 Cookie 过期，也不应继续提交签到。
+v6 修复 v5 只抓短期 Bearer、无法隔日主动续期的问题：**显式交接一个浏览器会话给 Loon 独占刷新**。这不是与 Safari 双向同步 Cookie；用户必须停止使用已交接的那个浏览器会话，否则旧 refresh 重用可能吊销会话。
 
-## v5 迁移说明
+> 30 天是所核对上游的默认会话期限，不是本站承诺。WAF 放行与登录续期是两条链：refresh 有效不等于明天一定通过 WAF。本版本尚未用真实账号验证续期或隔日运行。
 
-旧 `POST /api/user/sign_in` 返回 404；现在按 New API 使用 `POST /api/user/checkin`。认证从旧 `session + New-Api-User` 迁至 Bearer，**旧凭证不能直接沿用**。
+## 安装与首次交接
 
-- 先匿名查询站点开关，只有明确开放且没有 Turnstile 才继续。
-- `self` 验证账号 → 查询服务端今日状态 → 未签到时最多提交一次 → 查询新余额。
-- `success:false` 即业务失败，不能用 HTTP 200 或 `code:0` 当作签到成功。
-- 已签到不重复提交；超时结果未知，不重放 POST；401、403、429、WAF 分别报告。
-- 仅保存成功登录/续期/self 响应证实的 Bearer 和账号，普通请求、游客、不成功响应不覆盖凭证。
-- 同 token/账号不重复提醒，同账号 token 更新静默保存，通知间隔 12 小时；换账号通知。
-- **不保存或主动使用浏览器的 `new_api_refresh`**：该 Cookie 轮换会让浏览器和脚本相互失效。自动签到优先用独立 PAT。
-- 移除旧版远程挑战 JavaScript `eval/new Function`。验证由用户在网页正常完成；不自动破解、绕过 Turnstile，也不声称 eval 是安全沙盒。
+1. 更新/重新导入 `anyrouter-checkin.lpx`，**只保留一份插件，停用旧版**。只开关旧插件不能获得新参数和捕获规则。JS 使用 `?v=6-20261202`，更新规则后停用再启用。
+2. 清空插件 `pat`（本次使用独占 refresh），设 `action=capture`。开启 `anyrouter.top` 的 MITM，信任证书。
+3. 在 Safari 正常登录 AnyRouter。需要完整的成功登录/刷新响应：JSON 中的账号、sid、access_token，以及响应 `Set-Cookie` 中的 **new_api_refresh 新值**。普通 `/self` 不能交接长效凭证；不会把请求里的旧 refresh 当成新值。
+4. 看到 **`[AnyRouter] ✅ 长效刷新凭证已保存`** 后，立即关闭该网页标签，**不要点击“退出登录”**（退出会撤销会话）。也不要再次打开该会话。若还要浏览站点，请使用独立浏览器配置/独立登录会话，不要复制同一 refresh 两边用。
+5. 改 `action=verify_refresh`，手动运行 **AnyRouter v6 手动运行**：仅公开状态预检 → 一次 refresh → 保存新轮换值 → self 验证账号，**不查询或提交签到**。此模式会消费并轮换 refresh，不是纯 GET 检查。
+6. 收到 **“续期验证通过”** 后，可以先改 `action=inspect` 查今日签到状态（不提交，但 access 过期时可续期），再改回 **`checkin`** 启用正常每日逻辑。默认手机本地时间 **08:35**。
 
-## 安装与升级
+旧 v5 只有短期 Bearer，不能直接迁移为完整 refresh。若登录走未被捕获的 OAuth 回调，可在正常登录后刷新页面，让官网产生 `/api/user/auth/refresh` 成功响应再交接；不要向聊天或仓库发送任何凭证。
 
-1. **更新/重新导入插件**（v5 参数与 response 规则有变化，仅开关旧插件不够）：
-   `https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter-checkin.lpx`
-2. 只保留一份 AnyRouter 插件，停用旧份，避免重复 cron。JS 已使用 `?v=5-20261130` 避开旧 URL 缓存；更新规则后停用再启用。
-3. 手动运行 `AnyRouter v5 手动签到`。站点关闭时不需要重新登录，先确认收到“站点已关闭签到”。
-4. 默认 cron 为**手机本地时间 08:35**；`action=checkin` 才检查并签到，`capture` 仅等待捕获，`clear` 只清本机缓存，不调用退出/撤销接口。
+导入地址：
+`https://raw.githubusercontent.com/BeThyself/loon/main/anyrouter/anyrouter-checkin.lpx`
 
-### 隔日自动运行：个人访问令牌（PAT）
+## 参数和运行模式
 
-若站点网页开放“个人访问令牌 / Access Tokens”，由用户在网页自行创建 `nap_` 开头的 PAT，权限只选 `profile:read`、`wallet:read`、`wallet:write`，填写插件 `pat` 参数。**不是 `sk-` 开头的模型 API Key，不要发到聊天或仓库。**
+| 参数/模式 | 行为 |
+|---|---|
+| `pat` | 可选 `nap_` PAT，非 `sk-` 模型 Key；填入后签到优先只用 PAT，不消费独占 refresh。权限 `profile:read`、`wallet:read`、`wallet:write`（钱包写不只限签到） |
+| `capture` | 只保存成功认证响应中的完整会话。不会主动请求、续期或签到；日常模式不再捕获网页认证 |
+| `verify_refresh` | 强制一次续期并 self 验证，先存轮换后查询；不签到。不要长期留在此模式，否则 cron 也只做验证 |
+| `inspect` | 读取站点状态、账号和今日签到状态，不 POST 签到。access 过期时可刷新，尚有效但 self401 时停止 |
+| `checkin` | 状态明确开放且无需 Turnstile → 必要时一次续期 → self → 查询今日状态 → 未签才最多一次 POST `/api/user/checkin` → 新余额 |
+| `clear` | 只清本插件本地凭证，不调用退出/撤销接口；`pat` 参数需另外清空 |
 
-`wallet:write` 不只允许签到，也属于钱包写权限；请妥善保管，选择合适过期时间，不再用时到网页撤销。本站是否开放 PAT 创建界面、真实账号 PAT 调用尚未验证；没有该入口时不能保证无人值守。
+## 安全与失败处理
 
-### 临时使用：成功响应捕获
+- 独立保存 refresh 值、Path、expiry 和账号/sid；响应新 Cookie 优先，支持数组/合并头、Expires 逗号和值中 `=`。删除指令不会复活旧值。
+- 每次续期前保存 `inflight`，响应成功后**一个 JSON bundle 先保存新 access + refresh，再 self**。网络错误、异常状态或缺少新 Cookie 时暂停旧 refresh，避免下次盲目重放。
+- 401/403 不循环刷新；429 本轮停止，并保存 Retry-After（无有效值则至少 60 秒），期间不提前重试。通知按真实阶段报告，不沿用先前 self401。
+- 若提示“任务中断/需重新交接”，确认没有任务运行并等待至少 **3 分钟**，设 `clear` 手动执行，再切 `capture` 重新登录交接。不能靠再次运行解除旧 refresh 的封锁。
+- 本地 lease + 延迟回读只降低并发风险，**Loon 没有原子 CAS，不是真正跨进程互斥**。只留一份插件，不要手动连点或在 cron 同时运行。中断标记保守阻止刷新重用。
+- 沿用捕获时 UA、白名单 WAF Cookie，不保证防护材料可隔日复用。WAF/验证码会停止，不 eval 远程脚本、不关闭 TLS 检查、不跟随重定向；refresh 只发给本域 `/api/user/auth/refresh`，其他 API 不携带 refresh/旧 session/用户 ID 头。
+- 凭证存在 Loon `$persistentStore`，属于敏感数据；不发送到服务器或第三方，不写日志。捕获通知按稳定账号/sid/refresh 去重并有 12 小时节流，Bearer 变化不会刷屏。
 
-开启 `anyrouter.top` 的 MITM 并信任证书，在 Safari 正常登录、刷新页面。v5 只监听登录/续期/self 的成功响应，身份明确后将短期 Bearer 存进 Loon 本地，不投递第三方。抓取本身不会签到或主动续期。
+## 文件与测试
 
-上游 access 默认约 15 分钟，**捕获一次短期 Bearer 不等于可隔日运行**。遇到过期时插件提示重新配置 PAT 或刷新网页，不反复登录、不重放浏览器 refresh。PAT 手填不需要 MITM 读取账号凭证；若 WAF 挡住 API，仍须在同设备网页正常验证并刷新。
-
-## 文件、测试与证据
-
-- `anyrouter-checkin.lpx`：v5 参数、成功响应捕获、cron、generic；`#!author=thyself`。
-- `anyrouter.js`：限定 `https://anyrouter.top` 请求，拒绝自动重定向，验证 TLS；仅发送 Bearer 及白名单 WAF Cookie，不发送旧 session、refresh 或 New-Api-User。
-- `tests/anyrouter.test.cjs`：Node 内置测试 + Loon 运行环境替身，**全部假凭证，不访问站点、不实际签到**。
+- `anyrouter-checkin.lpx`：v6 参数、response 捕获、08:35 cron、generic；author `thyself`。
+- `anyrouter.js`：独占续期、状态检查、单次签到及通知。
+- `tests/anyrouter.test.cjs`：迁移后的原签到/异常回归。
+- `tests/refresh-v6.test.cjs`：完整交接、轮换先存后验、错误暂停、删除、锁与 PAT。
+- `tests/refresh-smoke.test.cjs`：过期续期和未知结果防重放最小复现。
 
 ```sh
 node --check anyrouter/anyrouter.js
-node --test anyrouter/tests/anyrouter.test.cjs
+node --test anyrouter/tests/*.test.cjs
 python3 /var/minis/skills/loon-dev/scripts/loon_lint.py anyrouter/anyrouter-checkin.lpx
 ```
 
-协议依据：上游 [QuantumNous/new-api](https://github.com/QuantumNous/new-api)，核对提交 `04dfcbb` 的 `router/api-router.go`、`middleware/auth.go`、`middleware/access_token_routes.go`、`web/src/features/profile/api.ts`，并对照本站当前公开前端认证代码。只能证明所检查字段一致，**不能断言整个站点部署与上游完全相同**。
+测试使用虚构凭证和替身 HTTP，**不访问真实账号、不实际签到**。实际验收需依次验证完整保存、一次续期、access 过期后的续期、隔日自然运行，不承诺永久免登录。
 
-验证边界：本地回归、插件静态校验、公开 status 已检查；未使用真实账号执行新版签到、PAT、WAF 放行或隔日自然运行。站点关闭时不可能验证到账，不承诺永久免登录。
+## 协议来源与致谢
 
+协议依据 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) `04dfcbb` 的 `service/auth_session.go`、`controller/auth_session.go`、`router/api-router.go` 与 profile API，并对照已获取 AnyRouter 前端认证契约；不能据此断言站点与上游整个实现完全一致。
 
-历史致谢：v3/v4 挑战思路参考 823302271/custom-clash 和 wujunjr/anyrouter-checkin；v5 不再执行远程挑战脚本。
+历史 v3/v4 挑战思路参考 [823302271/custom-clash](https://github.com/823302271/custom-clash) 与 [wujunjr/anyrouter-checkin](https://github.com/wujunjr/anyrouter-checkin)。v5/v6 不再执行远程挑战脚本。

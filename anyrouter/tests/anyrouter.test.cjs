@@ -13,7 +13,7 @@ const state = { success: true, data: { enabled: true, stats: { checked_in_today:
 function run({ args = {}, store = {}, responses = [], request, response } = {}) {
   const calls = [], notes = [], writes = [];
   let done = 0, result;
-  const context = { $argument: args, console: { log() {} },
+  const context = { $argument: args, console: { log() {} }, setTimeout: fn => { fn(); return 1; }, clearTimeout() {},
     $persistentStore: { read: k => store[k], write(v, k) { writes.push(k); if (v === undefined) delete store[k]; else store[k] = String(v); return true; } },
     $notification: { post: (...n) => notes.push(n) },
     $done: v => { done++; result = v; },
@@ -85,20 +85,22 @@ test('ambiguous check-in timeout is not retried or reported as success', () => {
 test('legacy cookie alone gets migration guidance after public status', () => {
   const r = run({ store: { anyrouter_cookie: 'session=old_fixture_session', anyrouter_uid: '42' }, responses: [json(status)] });
   assert.equal(r.calls.length, 1);
-  assert.match(text(r), /新版认证|个人访问令牌/);
+  assert.match(text(r), /长效刷新凭证|新版认证|个人访问令牌/);
 });
 module.exports = { run, json, text, status, self, state, PAT };
 
 const ACCESS = 'fixture.header.payload_token_not_real';
-const authResponse = (id = 42, token = ACCESS) => ({ status: 200, body: JSON.stringify({ success: true, data: { access_token: token, token_type: 'Bearer', access_expires_at: Math.floor(Date.now() / 1000) + 900, session: { sid: 'fixture-session' }, user: { id } } }) });
+const V6 = 'anyrouter_' + 'auth_v6';
+const authResponse = (id = 42, token = ACCESS) => ({ status: 200, headers: {'Set-Cookie': 'new_api_refresh=fixture-session.fixtureRefresh; Path=/api/user/auth; Max-Age=86400; HttpOnly'}, body: JSON.stringify({ success: true, data: { access_token: token, token_type: 'Bearer', access_expires_at: Math.floor(Date.now() / 1000) + 900, session: { sid: 'fixture-session' }, user: { id } } }) });
 const authRequest = { url: BASE + '/api/user/auth/refresh', method: 'POST', headers: { Cookie: 'new_api_refresh=fixture-session.secret; session=ignored; acw_tc=fixture_waf_cookie' } };
-test('captures only successful trusted auth responses without network or refresh storage', () => {
-  const r = run({ request: authRequest, response: authResponse() });
-  assert.equal(JSON.parse(r.store.anyrouter_auth_v5).token, ACCESS);
+test('capture explicitly saves a full rotating session without any network request', () => {
+  const r = run({ args: {action: 'capture'}, request: authRequest, response: authResponse() });
+  assert.equal(JSON.parse(r.store[V6]).token, ACCESS);
   assert.equal(r.calls.length, 0);
   assert.ok(Object.values(r.store).every(v => !v.includes('fixture-session.secret')));
-  assert.equal(r.store.anyrouter_waf_v5, 'acw_tc=fixture_waf_cookie');
-  assert.match(text(r), /短期 Bearer/);
+  assert.equal(JSON.parse(r.store[V6]).waf, 'acw_tc=fixture_waf_cookie');
+  assert.equal(JSON.parse(r.store[V6]).refresh.value, 'fixture-session.fixtureRefresh');
+  assert.match(text(r), /长效刷新凭证/);
 });
 test('capture ignores foreign origin, failed auth, anonymous session and missing identity', () => {
   const cases = [
@@ -108,25 +110,25 @@ test('capture ignores foreign origin, failed auth, anonymous session and missing
     { request: authRequest, response: authResponse(0) }
   ];
   for (const c of cases) {
-    const r = run(c);
+    const r = run({...c,args:{action:'capture'}});
     assert.equal(r.store.anyrouter_auth_v5, undefined);
     assert.equal(r.calls.length, 0);
     assert.equal(r.notes.length, 0);
   }
 });
 test('same token capture is a no-op and rotation saves silently within notification gap', () => {
-  const store = run({ request: authRequest, response: authResponse() }).store;
-  const r = run({ store, request: authRequest, response: authResponse() });
+  const store = run({ args: {action: 'capture'}, request: authRequest, response: authResponse() }).store;
+  const r = run({ store, args: {action: 'capture'}, request: authRequest, response: authResponse() });
   assert.equal(r.notes.length, 0);
   const rotated = ACCESS + '_rotated';
-  const rr = run({ store, request: authRequest, response: authResponse(42, rotated) });
-  assert.equal(JSON.parse(rr.store.anyrouter_auth_v5).token, rotated);
+  const rr = run({ store, args: {action: 'capture'}, request: authRequest, response: authResponse(42, rotated) });
+  assert.equal(JSON.parse(rr.store[V6]).token, rotated);
   assert.equal(rr.notes.length, 0);
 });
 test('account switch capture notifies without inheriting previous account credential', () => {
-  const store = run({ request: authRequest, response: authResponse() }).store;
-  const r = run({ store, request: authRequest, response: authResponse(43, ACCESS + '_different') });
-  assert.equal(JSON.parse(r.store.anyrouter_auth_v5).uid, '43');
+  const store = run({ args: {action: 'capture'}, request: authRequest, response: authResponse() }).store;
+  const r = run({ store, args: {action: 'capture'}, request: authRequest, response: authResponse(43, ACCESS + '_different') });
+  assert.equal(JSON.parse(r.store[V6]).uid, '43');
   assert.equal(r.notes.length, 1);
 });
 test('clear only deletes local values; capture-only action never calls server', () => {
@@ -137,10 +139,10 @@ test('clear only deletes local values; capture-only action never calls server', 
   assert.equal(r.calls.length, 0);
   assert.equal(run({ args: { action: 'capture' } }).calls.length, 0);
 });
-test('expired captured token is not refreshed and old browser refresh is never replayed', () => {
+test('v5 short-lived token alone cannot authorize v6 refresh', () => {
   const r = run({ store: { anyrouter_auth_v5: JSON.stringify({ token: ACCESS, expires_at: 1, uid: '42' }) }, responses: [json(status)] });
   assert.equal(r.calls.length, 1);
-  assert.match(text(r), /短期凭证过期/);
+  assert.match(text(r), /缺少长效刷新凭证/);
 });
 test('WAF HTML is not evaluated and redirects cannot forward secrets', () => {
   const r = run({ args: { pat: PAT }, responses: [json('<html><script>throw new Error("MUST_NOT_EXECUTE")</script>arg1=xxx</html>')] });

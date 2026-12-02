@@ -1,8 +1,8 @@
 /*
- * AnyRouter 每日签到 · Loon · v5 (2026-11-30)
+ * AnyRouter 每日签到 · Loon · v6 (2026-12-02)
  * Fix New API migration: /api/user/checkin + Bearer, status-first fail-closed.
- * PAT is recommended for unattended use; short-lived Bearer is captured only
- * from successful login/refresh/self responses. Never rotates browser refresh.
+ * Explicit capture hands one rotating refresh session to Loon exclusively.
+ * New refresh is persisted before self; uncertain outcomes are never replayed.
  * No remote JavaScript evaluation, no automatic login, no third-party delivery.
  * Protocol reference: QuantumNous/new-api @ 04dfcbb, router/api-router.go,
  * middleware/access_token_routes.go, web/src/features/profile/api.ts.
@@ -65,13 +65,12 @@ function parseJSON(s) {
   try { return JSON.parse(s); } catch (e) { return null; }
 }
 
-/* ---------------- v5: bounded same-origin transport ---------------- */
+/* ---------------- bounded same-origin transport ---------------- */
 // Remote challenge JavaScript is not a sandbox: never evaluate it with Loon privileges.
 var K_AUTH = "anyrouter_auth_v5";
 var K_WAF = "anyrouter_waf_v5";
 var DONE = false;
 var SAFE_COOKIES = ["acw_sc" + "__v2", "acw_tc", "cdn_sec_tc"];
-function readAuth() { return parseJSON($persistentStore.read(K_AUTH) || "") || {}; }
 function cookieValue(ck, name) {
   var parts = String(ck || "").split(";");
   for (var i = 0; i < parts.length; i++) {
@@ -88,17 +87,34 @@ function wafCookies(ck) {
   }
   return out.join("; ");
 }
-function finish(value) { if (!DONE) { DONE = true; $done(value); } }
+function finish(value) {
+  if (DONE) return;
+  DONE=true;
+  if (LEASE) {
+    var lock=parseJSON($persistentStore.read(K_LOCK)||'')||{};
+    if(lock.owner===LEASE) write(K_LOCK,'');
+  }
+  $done(value || {});
+}
 function fail(title, stage, detail) { notify(title, stage, detail); finish(); }
 function call(method, path, token, cb) {
-  if (!/^\/api\/(?:status|user\/(?:self|checkin)(?:\?month=\d{4}-\d{2})?)$/.test(path)) {
+  if (LEASE) {
+    var lock=parseJSON($persistentStore.read(K_LOCK)||'')||{};
+    if(lock.owner!==LEASE || lock.until<=Date.now()) return cb('运行锁已失效，已停止',null);
+  }
+  if (path !== "/api/status" && path !== "/api/user/self" && path !== "/api/user/auth/refresh" && path !== "/api/user/checkin" && !/^\/api\/user\/checkin\?month=\d{4}-\d{2}$/.test(path)) {
     return cb("请求路径不在白名单内", null);
   }
-  var h = { "Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9", "User-Agent": UA,
+  var exclusive=session(), refreshing=path==="/api/user/auth/refresh";
+  var h = { "Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9", "User-Agent": exclusive.ua || UA,
     "Origin": BASE, "Referer": BASE + "/", "Cache-Control": "no-cache, no-store" };
-  var ck = wafCookies($persistentStore.read(K_WAF) || "");
+  var ck = wafCookies(exclusive.waf || $persistentStore.read(K_WAF) || "");
+  if(refreshing) {
+    ck += (ck ? '; ' : '')+'new_api_refresh='+exclusive.refresh.value;
+    h['X-Auth-Session']=exclusive.sid;
+  }
   if (ck) h.Cookie = ck;
-  if (token) h.Authorization = "Bearer " + token;
+  if (token && !refreshing) h.Authorization = "Bearer " + token;
   var opt = { url: BASE + path, headers: h, timeout: 15000, "auto-cookie": false, "auto-redirect": false, insecure: false };
   if (method === "POST") opt.body = "";
   var fn = method === "POST" ? $httpClient.post : $httpClient.get;
@@ -106,10 +122,10 @@ function call(method, path, token, cb) {
     if (err) return cb("网络请求失败", null);
     var status = Number(resp && (resp.status || resp.statusCode)) || 0;
     var text = String(body || ""), j = parseJSON(text);
-    var r = { status: status, json: j };
+    var r = { status: status, json: j, headers: resp && resp.headers || {} };
     if (status >= 300 && status < 400) return cb("站点发生跳转，已停止以防泄露凭证", r);
     if (!j && /arg1\s*=|aliyun_waf_|AliyunCaptcha|challenge-platform|<html|<!doctype/i.test(text)) {
-      return cb("WAF/网页验证拦截，请在 Safari 正常打开站点完成验证后刷新", r);
+      return cb("WAF/网页验证拦截，请使用独立网页会话验证；交接捕获需切 capture 后重新登录，旧独占会话不要继续打开", r);
     }
     if (!j) return cb("接口没有返回有效 JSON", r);
     cb(null, r);
@@ -121,7 +137,7 @@ function failure(err, r, stage) {
   var j = r && r.json || {}, s = r && r.status || 0;
   var code = String(j.code || j.error && j.error.code || "");
   var msg = String(j.message || j.error && j.error.message || "");
-  if (s === 401) return fail("❌ 凭证失效或凭证过期", stage, "重新配置个人访问令牌，或正常登录后刷新页面捕获短期凭证。");
+  if (s === 401) return fail("❌ 凭证失效或凭证过期", stage, "PAT 请检查过期时间；独占会话请切 capture 重新交接，勿反复重放旧 refresh。");
   if (s === 403 && /SCOPE|PERMISSION/i.test(code)) return fail("❌ 权限不足", stage, "个人访问令牌需要 profile:read、wallet:read、wallet:write。" );
   if (s === 403) return fail("⚠️ 访问被拒绝", stage, "可能是站点权限或 WAF；不是确定的 Cookie 过期。");
   if (s === 429) return fail("⚠️ 请求限流", stage, "本轮停止，不自动重试；请稍后再运行。");
@@ -130,84 +146,215 @@ function failure(err, r, stage) {
   // Never echo raw server bodies: they may contain credentials or request headers.
   fail("❌ 请求失败", stage + " · HTTP " + s, "服务端未确认成功，本轮已停止。");
 }
-function capture() {
-  var req = $request || {}, url = String(req.url || "");
-  if (!/^https:\/\/anyrouter\.top\/api\//.test(url)) return finish({});
-  if (typeof $response === "undefined" || !$response) return finish({});
-  var resp = $response;
-  var status = Number(resp.status || resp.statusCode);
-  var j = parseJSON(String(resp.body || ""));
-  if (!(status >= 200 && status < 300) || !j || j.success !== true) return finish({});
-  var d = j.data || {}, h = req.headers || {}, old = readAuth();
-  var route = url.slice(BASE.length).split("?")[0];
-  var user, token, expiry = 0;
-  if (/^\/api\/user\/(?:login(?:\/(?:2fa|verify|passkey\/finish))?|auth\/refresh|passkey\/login\/finish)$/.test(route)) {
-    user = d.user;
-    token = d.access_token;
-    expiry = Number(d.access_expires_at);
-    if (!d.session || !d.session.sid || !isFinite(expiry) || expiry <= Date.now() / 1000) return finish({});
-    if (String(d.token_type || "").toLowerCase() !== "bearer") return finish({});
-  } else if (route === "/api/user/self") {
-    user = d;
-    var m = /^Bearer\s+(\S+)$/i.exec(hget(h, "Authorization"));
-    token = m ? m[1] : "";
-    // Same captured token retains its known expiry. Unknown JWT expiry is never
-    // inferred as proof of identity; the successful self response supplies identity.
-    if (token === old.token) expiry = Number(old.expires_at) || 0;
-  } else return finish({});
-  if (!user || !/^\d+$/.test(String(user.id)) || Number(user.id) < 1 || !validToken(token)) return finish({});
-  var uid = String(user.id), now = Date.now();
-  var wf = wafCookies(hget(h, "Cookie"));
-  if (wf) write(K_WAF, wf);
-  if (token === old.token && uid === old.uid && expiry === (Number(old.expires_at) || 0)) return finish({});
-  if (!write(K_AUTH, JSON.stringify({ token: token, uid: uid, expires_at: expiry, captured_at: now }))) {
-    return fail("❌ 凭证保存失败", "v5 捕获", "Loon 本地存储写入失败，请勿认为已更新。");
+/* v6 exclusive refresh. Protocol: new-api @04dfcbb service/auth_session.go.
+ * This is a handoff, not browser-cookie synchronization. Capture only when explicitly armed.
+ * One persistent JSON value contains each rotated bundle; no remote eval or delivery. */
+var K_V6 = 'anyrouter_' + 'auth_v6', K_LOCK = 'anyrouter_v6_lease';
+var LEASE = '', REFRESHED = false;
+function rawSession() { return $persistentStore.read(K_V6) || ''; }
+function session() { return parseJSON(rawSession()) || {}; }
+function nonce() { return Date.now() + '-' + Math.random().toString(36).slice(2); }
+function safeText(s, max) { return typeof s === 'string' && s.length > 0 && s.length <= max && !/[\x00-\x20\x7f;]/.test(s); }
+function sameSession(raw) { return rawSession() === raw; }
+function saveSession(s, expected) {
+  if (expected !== undefined && !sameSession(expected)) return false;
+  s.rev = nonce();
+  return write(K_V6, JSON.stringify(s));
+}
+function authBundle(d, expected) {
+  return !!(d && d.user && /^[1-9]\d*$/.test(String(d.user.id)) && d.session &&
+    safeText(d.session.sid, 256) && validToken(d.access_token) &&
+    String(d.token_type).toLowerCase() === 'bearer' && Number(d.access_expires_at) > Date.now()/1000 &&
+    (!expected || String(d.user.id) === String(expected.uid) && d.session.sid === expected.sid));
+}
+function setCookieLines(headers) {
+  var lines = [];
+  for (var k in (headers || {})) {
+    if (!Object.prototype.hasOwnProperty.call(headers,k) || k.toLowerCase() !== 'set-cookie') continue;
+    var a = Array.isArray(headers[k]) ? headers[k] : [headers[k]];
+    for (var i=0; i<a.length && lines.length<64; i++) {
+      var p = String(a[i]).split(/,(?=\s*[^\s;,=]+\s*=)/);
+      for (var j=0; j<p.length && lines.length<64; j++) lines.push(p[j]);
+    }
   }
-  var last = Number($persistentStore.read(K_NOTIFIED)) || 0;
-  if (old.uid !== uid || now - last >= NOTIFY_GAP || !last) {
-    notify("✅ 已保存新版凭证", "v5 · 用户 " + uid,
-      token.indexOf("nap_") === 0 ? "个人访问令牌已保存；不会触发签到或续期。" : "短期 Bearer 已保存，不会触发签到或续期；隔日自动运行请配置个人访问令牌。");
-    write(K_NOTIFIED, now);
+  return lines;
+}
+function cookieRecord(line) {
+  var a=line.split(';'), pair=a.shift().trim(), i=pair.indexOf('=');
+  if(i<1) return null;
+  var r={name:pair.slice(0,i),value:pair.slice(i+1),attrs:{}};
+  for(var j=0;j<a.length;j++) {
+    var p=a[j].indexOf('='), key=(p<0?a[j]:a[j].slice(0,p)).trim().toLowerCase();
+    r.attrs[key]=p<0?'':a[j].slice(p+1).trim();
+  }
+  return r;
+}
+function refreshCookie(headers, sid, defaultPath, fallbackExpiry) {
+  var found=[], lines=setCookieLines(headers), now=Date.now();
+  for(var i=0;i<lines.length;i++) {
+    var c=cookieRecord(lines[i]); if(!c || c.name!=='new_api_refresh') continue;
+    var domain=String(c.attrs.domain || 'anyrouter.top').toLowerCase().replace(/^\./,'');
+    var path=c.attrs.path || defaultPath;
+    if(domain!=='anyrouter.top' || path!=='/api/user/auth') continue;
+    var expiry=Number(fallbackExpiry)||0;
+    if(c.attrs.expires!==undefined && isFinite(Date.parse(c.attrs.expires))) expiry=Date.parse(c.attrs.expires);
+    if(/^-?\d+$/.test(String(c.attrs['max-age']))) expiry=now+Math.min(Number(c.attrs['max-age']),30*86400)*1000;
+    if(c.value==='' || (c.attrs.expires!==undefined && isFinite(Date.parse(c.attrs.expires)) || /^-?\d+$/.test(String(c.attrs['max-age']))) && expiry<=now) found.push({deleted:true});
+    else if(safeText(c.value,8192) && c.value.indexOf(sid+'.')===0 && c.value.slice(sid.length+1).indexOf('.')<0 && c.value.length>sid.length+1) {
+      found.push({value:c.value,expires_at:expiry,path:'/api/user/auth'});
+    } else found.push({invalid:true});
+  }
+  // Conflicting duplicate fields cannot authorize a fallback to the request's old token.
+  if(found.length>1) return {invalid:true};
+  return found.length ? found[0] : null;
+}
+function wafFromResponse(headers, old) {
+  var values={}, parts=wafCookies(old).split(';');
+  for(var i=0;i<parts.length;i++){var p=parts[i].trim(),e=p.indexOf('=');if(e>0)values[p.slice(0,e)]=p.slice(e+1);}
+  var lines=setCookieLines(headers);
+  for(var j=0;j<lines.length;j++) {
+    var c=cookieRecord(lines[j]);if(!c || SAFE_COOKIES.indexOf(c.name)<0)continue;
+    var dom=String(c.attrs.domain || 'anyrouter.top').toLowerCase().replace(/^\./,'');
+    // Only root-scoped response WAF cookies are reused across our API paths.
+    if(dom!=='anyrouter.top' || c.attrs.path!=='/')continue;
+    if(!c.value || Number(c.attrs['max-age'])<=0 && c.attrs['max-age']!==undefined || c.attrs.expires && Date.parse(c.attrs.expires)<=Date.now())delete values[c.name];
+    else if(wafCookies(c.name+'='+c.value))values[c.name]=c.value;
+  }
+  return Object.keys(values).map(function(k){return k+'='+values[k];}).join('; ');
+}
+function capture() {
+  if(arg('action')!=='capture') return finish({});
+  var req=$request || {}, resp=typeof $response==='undefined'?null:$response;
+  if(!resp || !/^https:\/\/anyrouter\.top\/api\/user\/(?:login(?:\/(?:2fa|verify|passkey\/finish))?|auth\/refresh|passkey\/login\/finish)(?:\?|$)/.test(req.url || ''))return finish({});
+  var j=parseJSON(String(resp.body || '')), d=j && j.data;
+  if(Number(resp.status || resp.statusCode)!==200 || !j || j.success!==true || !authBundle(d))return finish({});
+  var rf=refreshCookie(resp.headers,d.session.sid,req.url.indexOf('/auth/refresh')>=0?'/api/user/auth':'/api/user',Number(d.session.expires_at)*1000);
+  // This deployment rotates on every successful refresh. A missing response cookie
+  // must NOT fall back to the already-spent request cookie.
+  var raw=rawSession(), old=parseJSON(raw)||{};
+  if(old.inflight || Number((parseJSON($persistentStore.read(K_LOCK)||'')||{}).until)>Date.now())return fail('⚠️ 正在运行','v6 捕获','等待至少3分钟无任务后，必要时 clear 再重新交接。');
+  if(rf && rf.deleted && old.sid===d.session.sid && String(old.uid)===String(d.user.id) && !old.inflight) {
+    old.refresh={path:'/api/user/auth',expires_at:0};old.blocked=true;saveSession(old,raw);
+    return fail('⚠️ 服务端已删除刷新凭证','v6 捕获','已移除旧值，不能回退到请求 Cookie。');
+  }
+  if(!rf || rf.deleted || rf.invalid) return fail('⚠️ 未捕获完整刷新凭证','v6 捕获','未保存不完整登录态；需正常登录/刷新成功响应中的 new_api_refresh，不能只抓 self。');
+  var ua=hget(req.headers,'User-Agent');
+  if(!ua || ua.length>1024 || /[\x00-\x1f\x7f]/.test(ua))ua=UA;
+  var s={uid:String(d.user.id),sid:d.session.sid,token:d.access_token,expires_at:Number(d.access_expires_at),
+    refresh:rf,ua:ua,waf:wafFromResponse(resp.headers,wafCookies(hget(req.headers,'Cookie'))),
+    captured_at:Date.now(),blocked:false,inflight:false};
+  var stable=old.uid===s.uid && old.sid===s.sid && old.refresh && old.refresh.value===rf.value && !old.blocked;
+  if(!saveSession(s,raw))return fail('❌ 刷新凭证保存失败','v6 捕获','请勿认为已完成交接。');
+  var last=Number($persistentStore.read(K_NOTIFIED))||0;
+  if(!stable && (old.uid!==s.uid || old.sid!==s.sid || !last || Date.now()-last>=NOTIFY_GAP)) {
+    notify('✅ 长效刷新凭证已保存','v6 · 尚未验证续期','立即关闭本会话网页（不要点退出），改 action=verify_refresh 验证；之后勿继续使用该浏览器会话。');
+    write(K_NOTIFIED,Date.now());
   }
   finish({});
 }
+function withLease(fn) {
+  var lock=parseJSON($persistentStore.read(K_LOCK)||'')||{};
+  if(Number(lock.until)>Date.now())return fail('ℹ️ 已有任务运行','v6','本轮不重复请求。');
+  LEASE=nonce();
+  if(!write(K_LOCK,JSON.stringify({owner:LEASE,until:Date.now()+150000})))return fail('❌ 无法取得运行锁','v6','本轮停止。');
+  // Loon has no atomic CAS. Delayed read-back reduces overlap; inflight marker additionally
+  // prevents refresh reuse across interrupted runs. This is not a cross-process mutex.
+  setTimeout(function(){
+    var c=parseJSON($persistentStore.read(K_LOCK)||'')||{};
+    if(c.owner!==LEASE){LEASE='';return fail('ℹ️ 任务重叠已停止','v6','未发送请求。');}
+    fn();
+  },150);
+}
+function blockedMessage() {return fail('⚠️ 独占会话需重新交接','v6 · 未重放旧 refresh','上次续期结果未知/任务中断：等待至少3分钟无任务后，用 clear 清本机状态，再切 capture 重新登录交接；勿重放旧 refresh。');}
+function renew(cb) {
+  var raw=rawSession(), s=parseJSON(raw)||{}, rf=s.refresh;
+  if(s.blocked || s.inflight)return blockedMessage();
+  if(Number(s.retry_after)>Date.now())return fail('⚠️ 续期限流等待','刷新凭证','尚未到服务端允许重试时间，本轮不发请求。');
+  if(!rf || !safeText(rf.value,8192) || !safeText(s.sid,256) || rf.value.indexOf(s.sid+'.')!==0 || rf.value.slice(s.sid.length+1).indexOf('.')>=0 || rf.path!=='/api/user/auth')return fail('❌ 缺少长效刷新凭证','v6','旧 v5 只有短期 Bearer；需按 capture 模式重新交接。');
+  if(Number(rf.expires_at)>0 && Number(rf.expires_at)<=Date.now())return fail('⚠️ 刷新凭证已到期','v6','重新登录捕获；不发送过期 Cookie。');
+  s.inflight=true;
+  if(!saveSession(s,raw))return fail('❌ 无法保存续期标记','刷新凭证','未发出刷新请求。');
+  var marked=rawSession();
+  call('POST','/api/user/auth/refresh','',function(err,r){
+    if(!sameSession(marked))return fail('⚠️ 凭证已变化','刷新凭证','丢弃旧回包，不覆盖新捕获；停止本轮。');
+    var next=parseJSON(marked), d=r && r.json && r.json.data;
+    var cookie=refreshCookie(r && r.headers,next.sid,'/api/user/auth',Number(d && d.session && d.session.expires_at)*1000 || rf.expires_at);
+    next.inflight=false;
+    if(cookie && cookie.deleted){next.refresh={path:'/api/user/auth',expires_at:0};next.blocked=true;saveSession(next,marked);return blockedMessage();}
+    if(r && r.status===429 && !(cookie && !cookie.invalid)) {
+      var wait=hget(r.headers,'Retry-After'), seconds=/^\d+$/.test(wait)?Number(wait):Math.ceil((Date.parse(wait)-Date.now())/1000);
+      next.retry_after=Date.now()+(isFinite(seconds)&&seconds>0?seconds:60)*1000;
+      if(!saveSession(next,marked))return fail('❌ 续期状态保存失败','刷新凭证','停止运行，勿重放旧凭证。');
+      return failure(null,r,'刷新凭证');
+    }
+    if(err || !good(r) || !authBundle(d,next) || !cookie || cookie.invalid || cookie.value===rf.value) {
+      next.blocked=true;
+      if(!saveSession(next,marked))return fail('❌ 续期状态保存失败','刷新凭证','停止运行，勿重放旧凭证。');
+      if(err || r && !good(r))return failure(err,r,'刷新凭证（已暂停重试）');
+      return fail('⚠️ 刷新结果不完整','刷新凭证','未取得匹配账号的新刷新 Cookie，暂停重试，避免重用旧 token 吊销会话。');
+    }
+    next.token=d.access_token;next.expires_at=Number(d.access_expires_at);next.refresh=cookie;next.blocked=false;
+    next.refreshed_at=Date.now();next.retry_after=0;
+    if(!saveSession(next,marked))return fail('❌ 轮换落盘失败','刷新凭证','服务端可能已轮换；停止并重新交接，勿重放旧 token。');
+    REFRESHED=true;cb(next);
+  });
+}
+
 function validToken(t) { return typeof t === "string" && /^[A-Za-z0-9._~-]{16,8192}$/.test(t); }
 
-/* ---------------- v5: status -> self -> checkin status -> one POST ---------------- */
+/* ---------------- v6: status -> renew if needed -> self -> one checkin ---------------- */
 function run() {
-  var action = arg("action");
-  if (action === "clear") {
-    var keys = [K_AUTH, K_WAF, K_CK, K_UID, K_TS, K_NOTIFIED], ok = true;
-    for (var i = 0; i < keys.length; i++) if (!write(keys[i], "")) ok = false;
-    return fail(ok ? "🧹 已清除本地凭证" : "❌ 清除未完全成功", "v5 · 不会退出网页账号",
-      "插件参数中的个人访问令牌须另行清空；未调用服务端退出或撤销接口。");
-  }
-  if (action === "login" || action === "capture") return fail("ℹ️ 等待网页捕获", "v5", "开启 MITM 后正常登录并刷新页面；不会自动登录或签到。");
-  call("GET", "/api/status", "", function (err, r) {
-    if (!good(r) || err) return failure(err, r, "站点状态");
-    var s = r.json.data || {};
-    if (Number(s.quota_per_unit) > 0 && isFinite(Number(s.quota_per_unit))) QUOTA_UNIT = Number(s.quota_per_unit);
-    if (s.checkin_enabled === false) return fail("ℹ️ 站点已关闭签到", "v5 · 未提交签到",
-      "AnyRouter 的 checkin_enabled=false；不是 Cookie 失效。插件不会调用旧接口，待站点开放后再运行。");
-    if (s.checkin_enabled !== true) return fail("⚠️ 站点状态未确认", "v5 · 未提交签到", "未读到明确的签到开关，已安全停止。");
-    if (s.turnstile_check === true) return fail("⚠️ 需要人工验证", "v5 · 请到网页手动签到", "站点开启 Turnstile，插件不会尝试绕过验证。");
-    if (s.turnstile_check !== false) return fail("⚠️ 验证配置未确认", "v5 · 未提交签到", "未读到明确的验证码开关，已安全停止。");
-    var auth = readAuth(), configured = arg("pat").trim();
-    var token = configured || auth.token || "";
-    if (!validToken(token) || configured && token.indexOf("nap_") !== 0) {
-      return fail("❌ 需要新版认证", "v5 · 旧 session 不能继续使用", "在插件 pat 参数填个人访问令牌（非 sk- 模型 API Key）；也可登录网页捕获短期 Bearer。");
+  var action=arg('action') || 'checkin';
+  if(action==='capture' || action==='login')return fail('ℹ️ 等待完整刷新凭证','v6 捕获模式','仅捕获成功登录/刷新响应；完成后关闭该网页，不点退出，再改 verify_refresh。');
+  if(['checkin','inspect','verify_refresh','clear'].indexOf(action)<0)return fail('❌ 未知运行模式','v6','请检查插件 action 参数。');
+  if(action!=='clear' && !arg('pat').trim() && session().inflight)return blockedMessage();
+  withLease(function(){
+    if(action==='clear') {
+      var keys=[K_V6,K_AUTH,K_WAF,K_CK,K_UID,K_TS,K_NOTIFIED],ok=true;
+      for(var i=0;i<keys.length;i++)if(!write(keys[i],''))ok=false;
+      return fail(ok?'🧹 已清除本地凭证':'❌ 清除未完全成功','v6 · 未撤销网页会话','pat 参数需另行清空；没有调用退出或会话撤销接口。');
     }
-    if (!configured && Number(auth.expires_at) > 0 && Number(auth.expires_at) <= Date.now() / 1000 + 10) {
-      return fail("⚠️ 短期凭证过期", "v5 · 未提交签到", "刷新网页仅能恢复本次短期凭证；隔日自动签到请配置个人访问令牌。为避免踢掉网页会话，插件不会轮换浏览器 refresh。");
-    }
-    call("GET", "/api/user/self", token, function (err, r) {
-      if (err || !good(r)) return failure(err, r, "验证登录状态");
-      var user = r.json.data;
-      if (!user || !/^\d+$/.test(String(user.id)) || Number(user.id) < 1) return fail("❌ 身份校验失败", "v5 · 未提交签到", "登录状态响应缺少有效用户 ID。");
-      checkin(token, user);
+    call('GET','/api/status','',function(err,r){
+      if(err || !good(r))return failure(err,r,'站点状态');
+      var flags=r.json.data || {};
+      if(Number(flags.quota_per_unit)>0 && isFinite(Number(flags.quota_per_unit)))QUOTA_UNIT=Number(flags.quota_per_unit);
+      // Verification never submits checkin, even when checkin is disabled or protected.
+      if(action!=='verify_refresh') {
+        if(flags.checkin_enabled===false)return fail('ℹ️ 站点已关闭签到','v6 · 未提交签到','checkin_enabled=false；不是 Cookie 失效。');
+        if(flags.checkin_enabled!==true)return fail('⚠️ 站点状态未确认','v6 · 未提交签到','缺少明确的签到开关，停止本轮。');
+        if(flags.turnstile_check===true)return fail('⚠️ 需要人工验证','v6 · 未提交签到','请在另一个独立网页会话处理；不要重新打开已交给 Loon 的旧会话。');
+        if(flags.turnstile_check!==false)return fail('⚠️ 验证配置未确认','v6 · 未提交签到','缺少验证码配置，停止本轮。');
+      }
+      var configured=arg('pat').trim();
+      if(configured) {
+        if(action==='verify_refresh')return fail('⚠️ 验证入口不使用 PAT','v6','请清空 pat 才能验证独占 refresh；PAT 优先的日常模式不需要续期。');
+        if(!validToken(configured) || configured.indexOf('nap_')!==0)return fail('❌ 需要新版认证','v6','pat 必须是 nap_ 开头的个人访问令牌。');
+        return verifyUser(configured,null,false,action);
+      }
+      var s=session();
+      if(s.blocked || s.inflight)return blockedMessage();
+      if(action==='verify_refresh' || !validToken(s.token) || Number(s.expires_at)<=Date.now()/1000+60 || !Number(s.expires_at)) {
+        return renew(function(fresh){verifyUser(fresh.token,fresh,false,action);});
+      }
+      verifyUser(s.token,s,action==='checkin',action);
     });
   });
 }
+function verifyUser(token,expected,mayRefresh,action) {
+  var raw=rawSession();
+  call('GET','/api/user/self',token,function(err,r){
+    if(expected && !sameSession(raw))return fail('⚠️ 凭证已变化','验证登录状态','停止本轮，不将结果用于新的会话。');
+    if(!err && r && r.status===401 && expected && mayRefresh && !REFRESHED) {
+      return renew(function(fresh){verifyUser(fresh.token,fresh,false,action);});
+    }
+    if(err || !good(r))return failure(err,r,REFRESHED?'续期后验证身份':'验证登录状态');
+    var user=r.json.data;
+    if(!user || !/^[1-9]\d*$/.test(String(user.id)) || expected && String(user.id)!==String(expected.uid))return fail('❌ 身份校验失败','v6 · 未提交签到','返回的账号与独占会话不一致，已停止。');
+    if(action==='verify_refresh')return report('✅ 续期验证通过',user,'新 refresh 已保存，账号验证通过；本次未查询或提交签到。');
+    checkin(token,user);
+  });
+}
+
 function checkin(token, user) {
   var now = new Date();
   var month = now.getFullYear() + "-" + ("0" + (now.getMonth() + 1)).slice(-2);
@@ -216,6 +363,7 @@ function checkin(token, user) {
     var d = r.json.data;
     if (d && d.stats && d.stats.checked_in_today === true) return report("ℹ️ 今日已签到", user, "本轮未重复提交。");
     if (!d || !d.stats || d.stats.checked_in_today !== false) return fail("⚠️ 签到状态未确认", "v5 · 未提交签到", "缺少明确的今日签到状态，为避免重复请求已停止。");
+    if(arg('action')==='inspect') return report('ℹ️ 今日未签到',user,'只读检查完成，未提交签到。');
     call("POST", "/api/user/checkin", token, function (err, r) {
       if (err && !r) return fail("⚠️ 签到结果未知", "v5 · 不会自动重试", "网络中断可能发生在提交之后，请先在网页核对今日签到状态。");
       var j = r && r.json || {}, msg = String(j.message || "");
@@ -236,7 +384,7 @@ function checkin(token, user) {
 }
 function report(title, user, line) {
   if (user) line += " · 余额 " + money(user.quota) + " · 已用 " + money(user.used_quota);
-  notify(title, "v5", line);
+  notify(title, "v6", line);
   finish();
 }
 if (typeof $request !== "undefined" && $request) capture();
