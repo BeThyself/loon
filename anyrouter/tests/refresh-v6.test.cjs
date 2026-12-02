@@ -492,3 +492,56 @@ test('Retry-After deadline prevents a later execution refreshing early', async (
   assert.equal(again.calls.filter(isRefresh).length,0);
   assert.equal(read(store).blocked,false);
 });
+
+// Capture triage: only synthetic headers, no real credentials or network.
+test('newline-separated Set-Cookie entries do not hide the auth cookie', async () => {
+  for(const sep of ['\n','\r\n','\r']) {
+    const sc=['new_api_has_session=1; Path=/','new_api_refresh='+ROTATED+'; Path=/api/user/auth; Max-Age=86400; HttpOnly','acw_tc=fakeWaf; Path=/'].join(sep);
+    const r=await run({args:{action:'capture'},...browser(bundle(),{'Set-Cookie':sc})});
+    assertRotated(r.store);assert.equal(r.calls.length,0);
+  }
+});
+test('capture diagnostic distinguishes absent, missing, scope, sid, format, duplicate, deleted without exposing values', async () => {
+  const cases=[
+    [{},'CAP_NO_SET_COOKIE'],
+    [{'Set-Cookie':'new_api_has_session=1; Path=/'},'CAP_REFRESH_NOT_FOUND'],
+    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/other'},'CAP_SCOPE'],
+    [{'Set-Cookie':'new_api_refresh='+ROTATED+'; Path=/api/user/auth; Domain=evil.invalid'},'CAP_SCOPE'],
+    [{'Set-Cookie':'new_api_refresh=anotherSid.fixtureSecret; Path=/api/user/auth'},'CAP_SID'],
+    [{'Set-Cookie':'new_api_refresh=fixtureSid.bad.secret; Path=/api/user/auth'},'CAP_FORMAT'],
+    [{'Set-Cookie':['new_api_refresh='+ROTATED+'; Path=/api/user/auth','new_api_refresh='+REFRESH+'; Path=/api/user/auth']},'CAP_DUPLICATE'],
+    [{'Set-Cookie':'new_api_refresh=deleted; Path=/api/user/auth; Max-Age=0'},'CAP_DELETED']
+  ];
+  for(const [headers,reason] of cases) {
+    const store=seeded(),before=clone(store);
+    const r=await run({args:{action:'capture'},store,...browser(bundle(),headers)});
+    const output=r.notes.flat().join(' ')+' '+r.logs.join(' ');
+    assert.ok(output.includes(reason),reason);
+    assert.ok(output.includes('v6.1'));
+    for(const secret of [ROTATED,REFRESH,ACCESS,NEXT,'anotherSid','fixtureSecret','evil.invalid'])assert.ok(!output.includes(secret),'leaked '+secret);
+    assert.equal(r.calls.length,0);
+    if(reason!=='CAP_DELETED')assert.deepEqual(store,before);
+  }
+});
+test('same-origin LinuxDO OAuth login callback can hand off a full response bundle', async () => {
+  const b=browser();b.request.url=BASE+'/api/oauth/linuxdo?code=never_log_this&state=never_log_state';b.request.method='GET';
+  const r=await run({args:{action:'capture'},...b});assertRotated(r.store);
+  const output=r.notes.flat().join(' ')+r.logs.join(' ');
+  assert.ok(!output.includes('never_log_'));assert.equal(r.calls.length,0);
+});
+test('OAuth failure, bind, state and foreign-origin callbacks cannot replace credentials', async () => {
+  for(const endpoint of ['/api/oauth/state','/api/oauth/email/bind','/api/oauth/linuxdo/bind','/api/oauth/unknown']) {
+    const store=seeded(),before=clone(store),b=browser();b.request.url=BASE+endpoint;
+    await run({args:{action:'capture'},store,...b});assert.deepEqual(store,before);
+  }
+  for(const body of [{success:false,data:bundle().data},{success:true,data:{action:'bind'}}]) {
+    const store=seeded(),before=clone(store),b=browser(body);b.request.url=BASE+'/api/oauth/linuxdo';
+    await run({args:{action:'capture'},store,...b});assert.deepEqual(store,before);
+  }
+});
+test('request Set-Cookie lookalikes and matching spent request values never authorize missing response cookie', async () => {
+  const store=seeded(),before=clone(store),b=browser(bundle(),{});
+  b.request.headers['Set-Cookie']='new_api_refresh='+ROTATED+'; Path=/api/user/auth';
+  const r=await run({args:{action:'capture'},store,...b});assert.deepEqual(store,before);
+  assert.ok(r.notes.flat().join(' ').includes('CAP_NO_SET_COOKIE'));
+});

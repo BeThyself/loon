@@ -13,7 +13,7 @@
 | 微博净化[墨鱼版] | [`weibo/WeiboEnhanced.plugin`](weibo/WeiboEnhanced.plugin) | 微博去广告、精简信息流、去开屏 | 自动 | 作者 CDN（跟随上游更新） |
 | 麦片屏幕翻译 会员解锁 | [`mppmfy/MaipianVIP.plugin`](mppmfy/MaipianVIP.plugin) | 把会员 / 剩余次数接口改写成永久高级订阅（仅本地展示，不涉及真实付费） | 自动 | 本仓库 |
 | 小黑盒签到 | [`heybox/heybox-checkin.lpx`](heybox/heybox-checkin.lpx) | 抓 Cookie，每天 08:20 自动签到领 20 H 币 | cron + 首次打开签到页 | 本仓库 |
-| AnyRouter 每日签到 v6 | [`anyrouter/anyrouter-checkin.lpx`](anyrouter/anyrouter-checkin.lpx) | 独占 refresh 自动续期；先 capture 交接并关闭原网页，再 verify_refresh 验证、checkin 运行。每日本地 08:35；PAT 可选，WAF/验证码停止 | cron + 显式认证响应交接 | 本仓库 |
+| AnyRouter 每日签到 v6.1 | [`anyrouter/anyrouter-checkin.lpx`](anyrouter/anyrouter-checkin.lpx) | 独占 refresh 自动续期；捕获支持换行 Set-Cookie 和 OAuth 回调，失败仅报脱敏原因码。先 capture 交接并关闭原网页，再 verify_refresh 验证、checkin 运行。每日本地 08:35 | cron + 显式认证响应交接 | 本仓库 |
 | AgentRouter 每日签到 | [`agentrouter/agentrouter-checkin.lpx`](agentrouter/agentrouter-checkin.lpx) | Cookie / 密码双模式，每天 09:00 签到（本机已改由服务器跑，插件留作备用） | cron + 首次登录网页 | 本仓库 |
 | 随时跑路 刷新凭证 v8 | [`runanytime/runanytime-capture.lpx`](runanytime/runanytime-capture.lpx) | 从成功认证响应独立保存刷新 Cookie，防止普通请求覆盖；捕获端仅保存；服务器每天北京时间 09:02～09:12 自动续期并签到，隔日稳定性观察中 | 登录/刷新成功响应 + 手动自检 | 本仓库源码 / 自家 VPS 托管 |
 | NodeSeek 链接跳 App | [`nodeseek-jump/nodeseek-jump.lpx`](nodeseek-jump/nodeseek-jump.lpx) | 防循环 v2：仅放行根地址 Referer 保护正文；帖子 Referer 仍可 302 到 NS Connect（需 v1.5.0+） | 非根 Referer 的 GET 帖子链接 | 内嵌于 lpx |
@@ -53,7 +53,7 @@ mppmfy/       MaipianVIP.plugin · mppmfy.response.js
 heybox/       heybox-checkin.lpx · heybox.js
 anyrouter/    anyrouter-checkin.lpx · anyrouter.js · tests/anyrouter.test.cjs
               tests/refresh-v6.test.cjs · tests/refresh-smoke.test.cjs
-              （v6 独占交接、只续期验证、恢复步骤与验收边界见目录 README）
+              （v6.1 独占交接、CAP 失败码、只续期验证与验收边界见目录 README）
 agentrouter/  agentrouter-checkin.lpx · agentrouter_checkin.js
 runanytime/   runanytime-capture.lpx · runanytime-capture.js
               auth_store.py · auth_probe.py · receiver.py · checkin.py
